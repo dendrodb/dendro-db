@@ -13,9 +13,7 @@ pub mod shapecache;
 use crate::engine::{commit_tx, Database, Prepared, Session};
 use crate::error::{Result, SqlError};
 use crate::types::{ColType, ColumnMeta, Output, RecordSet, SqlValue};
-use sqlparser::ast::Statement;
-use sqlparser::ast::Value as PV;
-use sqlparser::parser::Parser;
+use sqlparser::ast::{Statement, Value as PV};
 use std::sync::Arc;
 
 /// 方言访问口（档案分派见 [`dialect::SqlDialect::profile`]）
@@ -37,14 +35,7 @@ pub fn agg_display(e: &sqlparser::ast::Expr) -> String {
 const PLAN_CACHE_CAP: usize = 4096;
 const PLAN_CACHE_SHARD_CAP: usize = PLAN_CACHE_CAP / 16;
 
-/// P 层解析冒烟入口（ir-spec B0-a/b/c 与工具用）：与执行路径完全一致的
-/// SQL→AST 行为（parse_batch + 时间旅行方言回退同源）。返回 AST 的
-/// Debug 串——供"解析幂等"（两次解析恒同串）与语料冒烟断言使用。
-pub fn parse_only(sql: &str, d: SqlDialect) -> std::result::Result<String, String> {
-    parse_batch(sql, d)
-        .map(|stmts| format!("{stmts:?}"))
-        .map_err(|e| e.message)
-}
+pub use dendro_sql::{parse_batch, parse_only, split_statements};
 
 /// v2b B1：标量层步列表（编译 + eval_row）。compile-or-fallback 合同。
 pub mod dialect;
@@ -55,76 +46,6 @@ pub mod scalar;
 pub mod stats;
 
 pub use dialect::{DialectProfile, SqlDialect};
-
-pub(crate) fn parse_batch(sql: &str, d: SqlDialect) -> Result<Vec<Statement>> {
-    // 方言行为面经档案接口动态分派（parse 方言 / 占位符归一）——
-    // wire 层各自声明，此处零 match
-    let profile = d.profile();
-    let dialect: &dyn sqlparser::dialect::Dialect = profile.parser();
-    // 分支族语句先于 sqlparser（其语法非标准）
-    if let Some(st) = branch_statement(sql) {
-        return Ok(vec![st]);
-    }
-    let parse = |dialect: &dyn sqlparser::dialect::Dialect| {
-        Parser::new(dialect)
-            .try_with_sql(sql)
-            .map_err(|e| SqlError::syntax(short_err(&e)))?
-            .parse_statements()
-            .map_err(|e| SqlError::syntax(short_err(&e)))
-    };
-    match parse(dialect) {
-        Ok(mut stmts) => {
-            if profile.positional_placeholders() {
-                crate::sql::dialect::normalize_positional(&mut stmts);
-            }
-            Ok(stmts)
-        }
-        Err(e) => {
-            // P1-10 time travel：PG/MySQL 方言 supports_table_versioning=false。
-            // 触发条件 = SQL 含版本子句——按错误签名收窄是不可靠的：派生表内
-            // 的 `FOR` 会被 PG 解析器误当别名吞掉，报错远离子句位置（slt 019
-            // 实证）。已知残留（审计 R3）：E'' 转义串与版本子句同句时走兜底
-            // 方言词法（trait 默认无 E''）→ 42703，属罕见组合且失败是响亮的；
-            // sqlparser 的 E'' 支持是类型级门控（dialect_of!），自定义方言无法继承。
-            if sql.to_ascii_uppercase().contains("FOR SYSTEM_TIME") {
-                return parse(&DendroTimeTravelDialect);
-            }
-            Err(e)
-        }
-    }
-}
-
-/// time travel 查询专用方言（P1-10）：sqlparser 只对 BigQuery/MSSQL/Snowflake/
-/// Databricks 开 `supports_table_versioning`；本方言仅打开该开关，其余取
-/// trait 默认。只用于含 `FOR SYSTEM_TIME` 的重解析兜底（子集语法已验证：
-/// `FROM t FOR SYSTEM_TIME AS OF '<ts|hash>' [AS alias]`，版本子句在表名后、
-/// 别名前——sqlparser 的解析次序如此）。
-#[derive(Debug)]
-struct DendroTimeTravelDialect;
-
-impl sqlparser::dialect::Dialect for DendroTimeTravelDialect {
-    fn supports_table_versioning(&self) -> bool {
-        true
-    }
-    fn is_identifier_start(&self, c: char) -> bool {
-        c.is_alphabetic() || c == '_' || c == '#'
-    }
-    fn is_identifier_part(&self, c: char) -> bool {
-        c.is_alphanumeric() || c == '_' || c == '$' || c == '#'
-    }
-}
-
-fn short_err(e: &sqlparser::parser::ParserError) -> String {
-    let s = e.to_string();
-    s.lines().next().unwrap_or("parse error").to_string()
-}
-
-/// 分支族语句的轻量预解析 → 合成 Statement::Custom? sqlparser 无自定义——
-/// 用内部桥接：翻译为特殊的 Statement 分发标记。
-/// 这里直接把分支语句编码成 DDL 风格不现实；改为 exec_batch 内先拦截文本。
-fn branch_statement(_sql: &str) -> Option<Statement> {
-    None
-}
 
 /// 多语句批量执行
 pub(crate) fn exec_batch(db: &Database, sess: &mut Session, sql: &str) -> Result<Vec<Output>> {
@@ -239,104 +160,7 @@ pub(crate) fn exec_batch(db: &Database, sess: &mut Session, sql: &str) -> Result
 }
 
 /// 粗分割（sqlparser 也可做，但分支语句要先拦截；sqlparser 分割对自定义语法报错）
-fn split_statements(sql: &str) -> Vec<String> {
-    // 逐字符扫描，感知单引号/双引号/行注释/块注释/$$ dollar quote
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let bytes: Vec<char> = sql.chars().collect();
-    let mut i = 0usize;
-    let n = bytes.len();
-    while i < n {
-        let c = bytes[i];
-        if c == '\'' {
-            cur.push(c);
-            i += 1;
-            while i < n {
-                cur.push(bytes[i]);
-                if bytes[i] == '\'' {
-                    if i + 1 < n && bytes[i + 1] == '\'' {
-                        cur.push('\'');
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if c == '"' || c == '`' {
-            let q = c;
-            cur.push(c);
-            i += 1;
-            while i < n {
-                cur.push(bytes[i]);
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if c == '-' && i + 1 < n && bytes[i + 1] == '-' {
-            while i < n && bytes[i] != '\n' {
-                cur.push(bytes[i]);
-                i += 1;
-            }
-            continue;
-        }
-        if c == '/' && i + 1 < n && bytes[i + 1] == '*' {
-            while i < n {
-                cur.push(bytes[i]);
-                if bytes[i] == '*' && i + 1 < n && bytes[i + 1] == '/' {
-                    cur.push('/');
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if c == '$' {
-            // dollar-quoted $$...$$ 或 $tag$...$tag$
-            let mut tag = String::from("$");
-            let mut j = i + 1;
-            while j < n && (bytes[j].is_alphanumeric() || bytes[j] == '_') {
-                tag.push(bytes[j]);
-                j += 1;
-            }
-            if j < n && bytes[j] == '$' {
-                tag.push('$');
-                let open: String = tag.clone();
-                // 找闭合
-                let rest: String = bytes[j + 1..].iter().collect();
-                if let Some(pos) = rest.find(&open) {
-                    for &ch in &bytes[i..=j] {
-                        cur.push(ch);
-                    }
-                    let inner: Vec<char> = rest[..pos].chars().collect();
-                    cur.extend(inner);
-                    cur.push_str(&open);
-                    i = j + 1 + pos + open.chars().count();
-                    continue;
-                }
-            }
-        }
-        if c == ';' {
-            out.push(std::mem::take(&mut cur));
-            i += 1;
-            continue;
-        }
-        cur.push(c);
-        i += 1;
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out
-}
+
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum BranchKind {
@@ -972,7 +796,7 @@ pub(crate) fn exec_statement(
                         if !desc.is_empty() {
                             lines.push(desc);
                         }
-                        let lookup = crate::ir::plan::db_schema_lookup(db, sess);
+                        let lookup = crate::ir::db_schema_lookup(db, sess);
                         // 逐行成行（slt/sqllogictest 的行=记录约定；多行
                         // 单元格不参与比较协议）
                         lines.extend(

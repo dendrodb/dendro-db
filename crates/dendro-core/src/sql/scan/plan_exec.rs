@@ -16,42 +16,7 @@ use sqlparser::ast::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// sqlparser Function → AggCall（阶段1 IR 自足化：display 随结构携带，
-/// 计划构建/round-trip/执行共用——parse_plan_agg 重解析删除）
-pub(crate) fn agg_call_from_fn(
-    display: &str,
-    f: &sqlparser::ast::Function,
-) -> Result<crate::sql::agg::AggCall> {
-    let n = f.name.to_string().to_ascii_lowercase();
-    if !matches!(n.as_str(), "count" | "sum" | "avg" | "min" | "max") {
-        return Err(SqlError::internal(format!("plan agg fn: {display}")));
-    }
-    let (arg, is_star) = match fn_args(f).first() {
-        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => (Some(e.clone()), false),
-        Some(FunctionArg::Unnamed(FunctionArgExpr::Wildcard)) => (None, true),
-        _ => (None, false),
-    };
-    Ok(crate::sql::agg::AggCall {
-        func: n,
-        arg,
-        distinct: fn_distinct(f),
-        is_star,
-        display: display.to_string(),
-    })
-}
-
-/// display 串 → AggCall（计划方言 parser 专用——文本经 sqlparser
-/// 回解析为 Function；非热路径）
-pub(crate) fn agg_call_from_display(display: &str) -> Result<crate::sql::agg::AggCall> {
-    let e = crate::ir::plan::parse_expr_text_pub(display)
-        .ok_or_else(|| SqlError::internal(format!("plan agg parse: {display}")))?;
-    match e {
-        Expr::Function(f) => agg_call_from_fn(display, &f),
-        other => Err(SqlError::internal(format!(
-            "plan agg not a function: {other}"
-        ))),
-    }
-}
+pub(crate) use dendro_sql::scan::{agg_call_from_display, agg_call_from_fn};
 
 /// 组合聚合段执行（O-2c+ A3）：Aggregate → [HAVING Filter] → Project
 /// 一体求值——镜像 eval_select 聚合分支（同 group_aggregate/eval_having/

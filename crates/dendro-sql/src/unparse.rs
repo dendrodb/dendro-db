@@ -15,9 +15,9 @@
 //! 口径：raw 计划 = eval_query 同链的降级后、重写前
 //!（lower_subqueries → build_plan；rewrite_* 全部跳过）。
 
+use crate::dialect::SqlDialect;
 use crate::error::{Result, SqlError};
-use crate::ir::plan::Plan;
-use crate::sql::SqlDialect;
+use crate::plan::Plan;
 
 /// 渲染失败节点（诚实边界——不静默降级）
 #[derive(Debug)]
@@ -36,7 +36,7 @@ fn q(s: &str) -> String {
 }
 
 /// 聚合调用渲染（count(*)/count(DISTINCT u)/sum(v)）
-fn agg_call(f: &crate::sql::agg::AggCall) -> String {
+fn agg_call(f: &crate::agg::AggCall) -> String {
     let d = if f.distinct { "DISTINCT " } else { "" };
     match &f.arg {
         Some(a) if !f.is_star => format!("{}({d}{a})", f.func),
@@ -386,21 +386,21 @@ impl RoundtripReport {
 /// "最原始 IR"的单一构造口——dump/unparse/compare/roundtrip 共用。
 pub fn raw_plan(sql: &str, dialect: SqlDialect) -> Result<Plan> {
     use sqlparser::ast::Statement;
-    let stmts = crate::sql::parse_batch(sql, dialect)?;
+    let stmts = crate::parse_batch(sql, dialect)?;
     let Some(Statement::Query(q)) = stmts.into_iter().next() else {
         return Err(SqlError::not_supported("单条 SELECT"));
     };
     // 纯前端口径：不做 lower_subqueries（它需要 db 上下文做表内联；
     // 子查询谓词原样透传进计划——比 eval_query 链更原始一层）。
     // build_plan 失败本身即前端证据，诚实上抛。
-    Ok(crate::ir::plan::build_plan(&q)?)
+    Ok(crate::plan::build_plan(&q)?)
 }
 
 /// dump：SQL → 未优化 IR 文本（`dendro ir` 同源）
 pub fn dump_ir(sql: &str, dialect: SqlDialect) -> Result<String> {
     let p = raw_plan(sql, dialect)?;
     let none_lookup = |_t: &str| None;
-    Ok(crate::ir::plan::print_plan("q0", &p, &none_lookup))
+    Ok(crate::plan::print_plan("q0", &p, &none_lookup))
 }
 
 /// unparse：SQL → 未优化 IR → 重构 SQL'（`dendro unparse` 同源）
@@ -426,13 +426,13 @@ pub fn compare_sql(a: &str, b: &str, dialect: SqlDialect) -> Result<CompareRepor
     let none_lookup = |_t: &str| None;
     // 正式形式比较（等价 ⟺ 唯一形式）；诊断打印与裁决同口径
     let (ca, cb) = (
-        crate::ir::canonical::canonicalize(&pa),
-        crate::ir::canonical::canonicalize(&pb),
+        crate::canonical::canonicalize(&pa),
+        crate::canonical::canonicalize(&pb),
     );
     let equal = ca == cb;
     let (ia, ib) = (
-        crate::ir::plan::print_plan("q0", &ca, &none_lookup),
-        crate::ir::plan::print_plan("q0", &cb, &none_lookup),
+        crate::plan::print_plan("q0", &ca, &none_lookup),
+        crate::plan::print_plan("q0", &cb, &none_lookup),
     );
     let divergence = if equal {
         None
@@ -452,18 +452,18 @@ pub fn compare_sql(a: &str, b: &str, dialect: SqlDialect) -> Result<CompareRepor
 pub fn roundtrip_report(sql: &str, dialect: SqlDialect) -> Result<RoundtripReport> {
     let p1 = raw_plan(sql, dialect)?;
     let none_lookup = |_t: &str| None;
-    let raw_ir = crate::ir::plan::print_plan("q0", &p1, &none_lookup);
+    let raw_ir = crate::plan::print_plan("q0", &p1, &none_lookup);
     let sql1 = plan_to_sql(&p1).map_err(|u| SqlError::not_supported(u.to_string()))?;
     // 第二遍：重构 SQL 必须可再解析（解析失败本身就是前端缺陷证据）
     let p2 = raw_plan(&sql1, dialect)?;
     let sql2 = plan_to_sql(&p2).map_err(|u| SqlError::not_supported(u.to_string()))?;
     // 正式形式等价（canonical 唯一性）——主裁决
     let (c1, c2) = (
-        crate::ir::canonical::canonicalize(&p1),
-        crate::ir::canonical::canonicalize(&p2),
+        crate::canonical::canonicalize(&p1),
+        crate::canonical::canonicalize(&p2),
     );
     let ir_equal = c1 == c2;
-    let canon_ir = crate::ir::plan::print_plan("q0", &c1, &none_lookup);
+    let canon_ir = crate::plan::print_plan("q0", &c1, &none_lookup);
     let _ = &c2;
     let fixpoint = sql1 == sql2;
     let divergence = if ir_equal && fixpoint {
@@ -472,8 +472,8 @@ pub fn roundtrip_report(sql: &str, dialect: SqlDialect) -> Result<RoundtripRepor
         // 主裁决失败：正式形式对照优先
         Some(format!(
             "正式形式分歧：\n--- canon P1 ---\n{}\n--- canon P2 ---\n{}",
-            crate::ir::plan::print_plan("q0", &c1, &none_lookup),
-            crate::ir::plan::print_plan("q0", &c2, &none_lookup)
+            crate::plan::print_plan("q0", &c1, &none_lookup),
+            crate::plan::print_plan("q0", &c2, &none_lookup)
         ))
     } else {
         Some(format!(
@@ -488,7 +488,7 @@ pub fn roundtrip_report(sql: &str, dialect: SqlDialect) -> Result<RoundtripRepor
         ir_equal,
         fixpoint,
         canon_ir,
-        canon_ir2: crate::ir::plan::print_plan("q0", &c2, &none_lookup),
+        canon_ir2: crate::plan::print_plan("q0", &c2, &none_lookup),
         divergence,
     })
 }

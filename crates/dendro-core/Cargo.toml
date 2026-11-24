@@ -19,6 +19,7 @@ zstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 arrow.workspace = true
+dendro-sql = { path = "../dendro-sql" }
 sqlparser.workspace = true
 tracing.workspace = true
 object_store.workspace = true
@@ -31,6 +32,7 @@ rand.workspace = true
 
 [dev-dependencies]
 dendro-columnar = { path = "../dendro-columnar" }
+dendro-sql = { path = "../dendro-sql" }
 sqlparser.workspace = true
 # 信号采样 CPU 剖析（SIGPROF + backtrace-rs——perf_event_paranoid=4 环境
 # 不可用 perf 的替代；flame 图经 inferno 渲染）

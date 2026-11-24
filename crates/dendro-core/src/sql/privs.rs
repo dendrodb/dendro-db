@@ -23,13 +23,12 @@ use crate::engine::{Database, Session};
 use crate::error::{Result, SqlError};
 use crate::sql::scan;
 use crate::types::Output;
-use sqlparser::ast::{GrantObjects, Grantee, Query, SetExpr, Statement, TableFactor};
+pub use dendro_sql::privs::{
+    obj_name, required_privs, PRIV_ALL, PRIV_DELETE, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE,
+};
 
-pub const PRIV_SELECT: u8 = 1;
-pub const PRIV_INSERT: u8 = 2;
-pub const PRIV_UPDATE: u8 = 4;
-pub const PRIV_DELETE: u8 = 8;
-pub const PRIV_ALL: u8 = PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE;
+use sqlparser::ast::{GrantObjects, Grantee, Statement};
+
 
 /// 引导超户（embed/pgwire 缺省 user；owner 为空的旧表视为它所有）
 pub const SUPERUSER: &str = "dendro";
@@ -51,103 +50,6 @@ fn entry_owner(entry: &crate::versioned::TableEntry) -> String {
         SUPERUSER.to_string()
     } else {
         norm_user(&entry.owner)
-    }
-}
-
-/// 语句 → [(表名, 所需权限位)]。**纯 AST 走查**（无 db 访问——视图
-/// 展开在 enforce 侧，见 check_table_ref）。覆盖：FROM/JOIN（含集合
-/// 操作两侧、派生表递归）、INSERT 目标+源、UPDATE/DELETE/TRUNCATE、
-/// CREATE VIEW 体、EXPLAIN 内层。
-pub(crate) fn required_privs(stmt: &Statement) -> Vec<(String, u8)> {
-    let mut out = Vec::new();
-    collect_stmt(stmt, &mut out);
-    out
-}
-
-fn collect_stmt(stmt: &Statement, out: &mut Vec<(String, u8)>) {
-    match stmt {
-        Statement::Query(q) => query_tables(q, PRIV_SELECT, out),
-        Statement::Insert(ins) => {
-            if let sqlparser::ast::TableObject::TableName(name) = &ins.table {
-                out.push((obj_name(name), PRIV_INSERT));
-            }
-            // INSERT ... SELECT：源查询仍需 SELECT
-            if let Some(src) = &ins.source {
-                query_tables(src, PRIV_SELECT, out);
-            }
-        }
-        Statement::Update(upd) => {
-            factor_tables(&upd.table, PRIV_UPDATE, out);
-        }
-        Statement::Delete(del) => {
-            for t in &del.tables {
-                out.push((obj_name(t), PRIV_DELETE));
-            }
-            match &del.from {
-                sqlparser::ast::FromTable::WithFromKeyword(from)
-                | sqlparser::ast::FromTable::WithoutKeyword(from) => {
-                    for twj in from {
-                        factor_tables(twj, PRIV_DELETE, out);
-                    }
-                }
-            }
-        }
-        Statement::Truncate(tr) => {
-            for t in &tr.table_names {
-                out.push((obj_name(&t.name), PRIV_DELETE));
-            }
-        }
-        // CREATE VIEW：视图体是存储的查询——建视图即读底层表（评审 P0：
-        // 原走查遗漏 → CREATE VIEW v AS SELECT * FROM secret 两步绕过）
-        Statement::CreateView(cv) => query_tables(&cv.query, PRIV_SELECT, out),
-        // EXPLAIN 内层语句同受门（防调度/形状泄漏；评审 P2）
-        Statement::Explain { statement, .. } => collect_stmt(statement, out),
-        _ => {}
-    }
-}
-
-fn obj_name(n: &sqlparser::ast::ObjectName) -> String {
-    n.0.iter()
-        .filter_map(|p| p.as_ident().map(|i| i.value.clone()))
-        .collect::<Vec<_>>()
-        .join(".")
-        .to_ascii_lowercase()
-}
-
-fn query_tables(q: &Query, bits: u8, out: &mut Vec<(String, u8)>) {
-    setexpr_tables(&q.body, bits, out);
-}
-
-fn setexpr_tables(se: &SetExpr, bits: u8, out: &mut Vec<(String, u8)>) {
-    match se {
-        SetExpr::Select(sel) => {
-            for twj in &sel.from {
-                factor_tables(twj, bits, out);
-            }
-        }
-        SetExpr::SetOperation { left, right, .. } => {
-            setexpr_tables(left, bits, out);
-            setexpr_tables(right, bits, out);
-        }
-        SetExpr::Query(inner) => query_tables(inner, bits, out),
-        _ => {}
-    }
-}
-
-fn factor_tables(twj: &sqlparser::ast::TableWithJoins, bits: u8, out: &mut Vec<(String, u8)>) {
-    factor_table(&twj.relation, bits, out);
-    for j in &twj.joins {
-        factor_table(&j.relation, bits, out);
-    }
-}
-
-fn factor_table(tf: &TableFactor, bits: u8, out: &mut Vec<(String, u8)>) {
-    match tf {
-        TableFactor::Table { name, .. } => out.push((obj_name(name), bits)),
-        // 派生表（评审 P0：原走查遗漏 → SELECT * FROM (SELECT * FROM
-        // secret) x 全量绕过）
-        TableFactor::Derived { subquery, .. } => query_tables(subquery, bits, out),
-        _ => {}
     }
 }
 

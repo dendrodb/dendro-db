@@ -12,9 +12,8 @@
 //! 注解（ScanAlt）不入计划本体。**v1 打印单向**（parse 随执行层
 //! 管线化落地——不承诺未实现的 round-trip）。
 
-use crate::engine::{Database, Session};
+use crate::agg::AggCall;
 use crate::error::Result;
-use crate::sql::agg::AggCall;
 use sqlparser::ast::{Expr, Query, SetExpr, TableFactor};
 
 /// 窗口调用（阶段1 IR 自足化：从 scan/window.rs 升格——计划与 AST
@@ -344,11 +343,11 @@ fn build_plan_body(q: &Query) -> Result<Plan> {
     // LIMIT/OFFSET（含 OFFSET-only、LIMIT-无-ORDER）
     if let Some(sqlparser::ast::LimitClause::LimitOffset { limit, offset, .. }) = &q.limit_clause {
         let lim = match limit {
-            Some(l) => Some(crate::sql::scan::eval_const(l)? as usize),
+            Some(l) => Some(crate::scan::eval_const(l)? as usize),
             None => None,
         };
         let off = match offset {
-            Some(off) => Some(crate::sql::scan::eval_const(&off.value)? as usize),
+            Some(off) => Some(crate::scan::eval_const(&off.value)? as usize),
             None => Some(0),
         }
         .unwrap_or(0);
@@ -469,13 +468,13 @@ fn build_select(sel: &sqlparser::ast::Select) -> Result<Plan> {
     // WHERE（L1：InSubquery 合取项先落 SemiJoin，残余谓词再上 Filter——
     // 半连接在过滤之下，行进 SemiJoin 前不被残余谓词裁剪）
     if let Some(w) = &sel.selection {
-        let conjuncts = crate::sql::optimize::flatten_and(w);
+        let conjuncts = crate::optimize::flatten_and(w);
         let mut residual: Vec<Expr> = Vec::new();
         for c in &conjuncts {
-            if let Some((key, subq, negated)) = crate::sql::optimize::as_semi_candidate(c) {
+            if let Some((key, subq, negated)) = crate::optimize::as_semi_candidate(c) {
                 // 相关子查询不在此下沉（子计划无外层行上下文）——
                 // 留在残余谓词，Filter 执行臂迭代求值
-                if !crate::sql::optimize::is_correlated(&subq) {
+                if !crate::optimize::is_correlated(&subq) {
                     plan = Plan::SemiJoin {
                         key,
                         negated,
@@ -487,7 +486,7 @@ fn build_select(sel: &sqlparser::ast::Select) -> Result<Plan> {
             }
             residual.push(c.clone());
         }
-        if let Some(pred) = crate::sql::optimize::fold_and(residual) {
+        if let Some(pred) = crate::optimize::fold_and(residual) {
             plan = Plan::Filter {
                 pred,
                 input: Box::new(plan),
@@ -495,7 +494,7 @@ fn build_select(sel: &sqlparser::ast::Select) -> Result<Plan> {
         }
     }
     // 窗口（合成列——Project 之下求值；与 eval_select 同收集口径）
-    let window_calls = crate::sql::scan::collect_window_calls(sel)?;
+    let window_calls = crate::scan::collect_window_calls(sel)?;
     if !window_calls.is_empty() {
         // 与 AST 路径同拒绝（单一语义面）：窗口 + GROUP BY/HAVING v1 不支持
         if !matches!(&sel.group_by, sqlparser::ast::GroupByExpr::Expressions(es, _) if es.is_empty())
@@ -531,11 +530,11 @@ fn build_select(sel: &sqlparser::ast::Select) -> Result<Plan> {
         e.clone()
     };
     // GROUP BY / 聚合
-    let has_agg = crate::sql::scan::projection_aggregates(&sel.projection).is_some()
+    let has_agg = crate::scan::projection_aggregates(&sel.projection).is_some()
         || sel
             .having
             .as_ref()
-            .map(crate::sql::scan::has_agg_expr)
+            .map(crate::scan::has_agg_expr)
             .unwrap_or(false);
     let keys: Vec<Expr> = match &sel.group_by {
         sqlparser::ast::GroupByExpr::Expressions(es, _) => {
@@ -586,22 +585,22 @@ fn build_select(sel: &sqlparser::ast::Select) -> Result<Plan> {
                 // 窗口项输出名 = 完整 display（与 AST 路径 patched 投影
                 // 同口径——40 字符截断在两路径间产生命名分叉）；普通
                 // 表达式维持 short_str
-                let display = if crate::sql::scan::expr_has_window(e) {
+                let display = if crate::scan::expr_has_window(e) {
                     e.to_string()
                 } else {
-                    crate::sql::scan::short_str_pub(e)
+                    crate::scan::short_str(e)
                 };
                 let mut ne = e.clone();
-                if crate::sql::scan::expr_has_window(e) {
-                    crate::sql::scan::rewrite_window_calls(&mut ne, &window_calls, &mut wc_idx);
+                if crate::scan::expr_has_window(e) {
+                    crate::scan::rewrite_window_calls(&mut ne, &window_calls, &mut wc_idx);
                 }
                 exprs.push(ne);
                 names.push(display);
             }
             sqlparser::ast::SelectItem::ExprWithAlias { expr, alias, .. } => {
                 let mut ne = expr.clone();
-                if crate::sql::scan::expr_has_window(expr) {
-                    crate::sql::scan::rewrite_window_calls(&mut ne, &window_calls, &mut wc_idx);
+                if crate::scan::expr_has_window(expr) {
+                    crate::scan::rewrite_window_calls(&mut ne, &window_calls, &mut wc_idx);
                 }
                 exprs.push(ne);
                 names.push(alias.value.clone());
@@ -663,7 +662,7 @@ fn collect_agg_calls_plan(e: &Expr, out: &mut Vec<AggCall>) -> Result<()> {
             if matches!(n.as_str(), "count" | "sum" | "avg" | "min" | "max") {
                 let d = e.to_string();
                 if !out.iter().any(|c| c.display == d) {
-                    out.push(crate::sql::scan::agg_call_from_fn(&d, f)?);
+                    out.push(crate::scan::agg_call_from_fn(&d, f)?);
                 }
             }
             if let sqlparser::ast::FunctionArguments::List(l) = &f.args {
@@ -733,11 +732,11 @@ fn rewrite_walk(plan: &mut Plan, out: &mut Vec<(String, Vec<Expr>)>) {
                     // residual 保留（hoist 仅为预过滤）。
                     let right_keys = right.scan_keys();
                     let keep_right = *kind == "left";
-                    let conjuncts = crate::sql::optimize::split_conjuncts(pred);
+                    let conjuncts = crate::optimize::split_conjuncts(pred);
                     let mut residual: Vec<Expr> = Vec::new();
                     let mut pushed: Vec<(String, Vec<Expr>)> = Vec::new();
                     for c in conjuncts {
-                        match crate::sql::optimize::conjunct_target(&c, &keys) {
+                        match crate::optimize::conjunct_target(&c, &keys) {
                             Some(k) => {
                                 if keep_right && right_keys.contains(&k) {
                                     residual.push(c.clone());
@@ -758,7 +757,7 @@ fn rewrite_walk(plan: &mut Plan, out: &mut Vec<(String, Vec<Expr>)>) {
                             // 已进 residual，不会走到这里）
                             *plan = std::mem::replace(input, Plan::Values);
                         } else {
-                            *pred = crate::sql::optimize::and_all(residual)
+                            *pred = crate::optimize::and_all(residual)
                                 .expect("residual 非空必有合取重组");
                         }
                     }
@@ -816,7 +815,7 @@ fn hoist_filters(join: &mut Plan, pushed: &[(String, Vec<Expr>)]) {
                 _ => unreachable!(),
             };
             if let Some((_, cs)) = pushed.iter().find(|(k, _)| *k == key) {
-                if let Some(w) = crate::sql::optimize::and_all(cs.clone()) {
+                if let Some(w) = crate::optimize::and_all(cs.clone()) {
                     *join = Plan::Filter {
                         pred: w,
                         input: Box::new(std::mem::replace(join, Plan::Values)),
@@ -835,23 +834,6 @@ fn hoist_filters(join: &mut Plan, pushed: &[(String, Vec<Expr>)]) {
 
 /// 表 schema 查询口（打印时的列/pk 呈现；未解析 = 省略 cols 属性）
 pub type SchemaLookup<'a> = &'a dyn Fn(&str) -> Option<(Vec<String>, Vec<u16>)>;
-
-/// 从 Database 解析的打印 lookup（EXPLAIN 用）
-pub fn db_schema_lookup<'a>(
-    db: &'a Database,
-    sess: &'a Session,
-) -> impl Fn(&str) -> Option<(Vec<String>, Vec<u16>)> + 'a {
-    move |t: &str| {
-        crate::sql::scan::resolve_table(db, &sess.branch, t)
-            .ok()
-            .map(|rc| {
-                (
-                    rc.0.columns.iter().map(|c| c.name.clone()).collect(),
-                    rc.0.pk.clone(),
-                )
-            })
-    }
-}
 
 struct Printer<'a> {
     out: String,
@@ -910,7 +892,7 @@ impl<'a> Printer<'a> {
                     .map(|v| {
                         format!(
                             ", version = {}",
-                            crate::ir::text::escape_sql_text(&v.display())
+                            crate::text_util::escape_sql_text(&v.display())
                         )
                     })
                     .unwrap_or_default();
@@ -938,7 +920,7 @@ impl<'a> Printer<'a> {
                 let id = self.next_id(3);
                 self.out.push_str(&format!(
                     "  {id} = filter {i}, pred {}\n",
-                    crate::ir::text::escape_sql_text(&pred.to_string())
+                    crate::text_util::escape_sql_text(&pred.to_string())
                 ));
                 id
             }
@@ -953,7 +935,7 @@ impl<'a> Printer<'a> {
                 let id = self.next_id(4);
                 self.out.push_str(&format!(
                     "  {id} = join {kind} {l}, {r} on {}\n",
-                    crate::ir::text::escape_sql_text(&on.to_string())
+                    crate::text_util::escape_sql_text(&on.to_string())
                 ));
                 id
             }
@@ -968,7 +950,7 @@ impl<'a> Printer<'a> {
                 let id = self.next_id(13);
                 self.out.push_str(&format!(
                     "  {id} = semijoin {i}, {s} {{negated = {negated}, key = {}}}\n",
-                    crate::ir::text::escape_sql_text(&key.to_string())
+                    crate::text_util::escape_sql_text(&key.to_string())
                 ));
                 id
             }
@@ -1008,7 +990,7 @@ impl<'a> Printer<'a> {
                 let es: Vec<String> = exprs.iter().map(|e| e.to_string()).collect();
                 let ns: Vec<String> = names
                     .iter()
-                    .map(|n| crate::ir::text::escape_sql_text(n))
+                    .map(|n| crate::text_util::escape_sql_text(n))
                     .collect();
                 self.out.push_str(&format!(
                     "  {id} = project {i} {{exprs = [{}], names = [{}]}}\n",
@@ -1130,7 +1112,7 @@ impl<'a> Printer<'a> {
 // ---------------------------------------------------------------------------
 
 /// SQL 表达式文本 → Expr（借道 parse_batch；谓词/投影两种包装）
-pub(crate) fn parse_expr_text_pub(t: &str) -> Option<Expr> {
+pub fn parse_expr_text_pub(t: &str) -> Option<Expr> {
     parse_expr_text(t, false)
 }
 
@@ -1140,7 +1122,7 @@ fn parse_expr_text(t: &str, as_pred: bool) -> Option<Expr> {
     } else {
         format!("SELECT {t}")
     };
-    let stmts = crate::sql::parse_batch(&sql, crate::sql::SqlDialect::Pg).ok()?;
+    let stmts = crate::parse_batch(&sql, crate::dialect::SqlDialect::Pg).ok()?;
     let q = stmts.into_iter().next()?;
     match q {
         sqlparser::ast::Statement::Query(q) => match *q.body {
@@ -1199,8 +1181,8 @@ fn split_top_level(s: &str) -> Option<Vec<String>> {
 fn unquote(t: &str) -> Option<String> {
     let t = t.trim();
     let inner = t.strip_prefix('"')?;
-    let end = crate::ir::text::find_str_end(inner)?;
-    crate::ir::text::json_unescape(&inner[..end])
+    let end = crate::text_util::find_str_end(inner)?;
+    crate::text_util::json_unescape(&inner[..end])
 }
 
 /// 解析 dendro.ir v1 plan 块（fail-closed：任何未知行/坏引用 → None）。
@@ -1262,9 +1244,9 @@ pub fn parse_plan(text: &str) -> Option<Plan> {
                 match tail.split_once(", version = ") {
                     Some((_, v)) => {
                         let inner = v.strip_prefix('"')?; // 跳开引号
-                        let end = crate::ir::text::find_str_end(inner)?;
+                        let end = crate::text_util::find_str_end(inner)?;
                         Some(Some(ScanVersion::parse_display(
-                            &crate::ir::text::json_unescape(&inner[..end])?,
+                            &crate::text_util::json_unescape(&inner[..end])?,
                         )))
                     }
                     None => Some(None),
@@ -1353,7 +1335,7 @@ pub fn parse_plan(text: &str) -> Option<Plan> {
                 .collect::<Option<Vec<_>>>()?;
             let aggs = split_top_level(aggs_s)?
                 .into_iter()
-                .map(|d| crate::sql::scan::agg_call_from_display(&d).ok())
+                .map(|d| crate::scan::agg_call_from_display(&d).ok())
                 .collect::<Option<Vec<_>>>()?;
             Plan::Aggregate { keys, aggs, input }
         } else if let Some(src) = body
@@ -1474,7 +1456,7 @@ pub fn parse_plan(text: &str) -> Option<Plan> {
                         Expr::Function(f) if f.over.is_some() => f,
                         _ => return None,
                     };
-                    crate::sql::scan::window_call_from_fn(&f.to_string(), &f, synth).ok()
+                    crate::scan::window_call_from_fn(&f.to_string(), &f, synth).ok()
                 })
                 .collect::<Option<Vec<_>>>()?;
             Plan::Window { calls, input }
@@ -1582,7 +1564,7 @@ mod tests {
     }
 
     fn plan_of(sql: &str) -> Plan {
-        let stmts = crate::sql::parse_batch(sql, crate::sql::SqlDialect::Pg).unwrap();
+        let stmts = crate::parse_batch(sql, crate::dialect::SqlDialect::Pg).unwrap();
         match &stmts[0] {
             sqlparser::ast::Statement::Query(q) => build_plan(q).unwrap(),
             _ => panic!("expected query"),

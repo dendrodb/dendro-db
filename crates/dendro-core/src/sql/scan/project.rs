@@ -16,6 +16,10 @@ use sqlparser::ast::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) use dendro_sql::scan::{
+    fn_args, fn_args_mut, fn_distinct, has_agg_expr, projection_aggregates,
+};
+
 /// 行集 first-seen 去重（SELECT DISTINCT / 保序；键 = 类型标签 + 值
 /// debug 编码——组键同口径，防跨类型碰撞）
 pub(crate) fn dedup_rows(rows: &mut Vec<Vec<SqlValue>>) {
@@ -28,20 +32,6 @@ pub(crate) fn dedup_rows(rows: &mut Vec<Vec<SqlValue>>) {
             .join("\u{1}");
         seen.insert(key)
     });
-}
-
-pub(crate) fn projection_aggregates(p: &[SelectItem]) -> Option<()> {
-    for item in p {
-        let e = match item {
-            SelectItem::UnnamedExpr(e) => e,
-            SelectItem::ExprWithAlias { expr, .. } => expr,
-            _ => continue,
-        };
-        if has_agg_expr(e) {
-            return Some(());
-        }
-    }
-    None
 }
 
 /// 递归检查表达式是否引用了任何列（Identifier/CompoundIdentifier）。
@@ -75,52 +65,6 @@ pub fn has_column_ref(e: &sqlparser::ast::Expr) -> bool {
         Expr::Between {
             expr, low, high, ..
         } => has_column_ref(expr) || has_column_ref(low) || has_column_ref(high),
-        _ => false,
-    }
-}
-
-pub(crate) fn fn_args(f: &sqlparser::ast::Function) -> &[FunctionArg] {
-    match &f.args {
-        sqlparser::ast::FunctionArguments::List(l) => &l.args,
-        _ => &[] as &[FunctionArg],
-    }
-}
-
-pub(crate) fn fn_distinct(f: &sqlparser::ast::Function) -> bool {
-    match &f.args {
-        sqlparser::ast::FunctionArguments::List(l) => {
-            matches!(
-                l.duplicate_treatment,
-                Some(sqlparser::ast::DuplicateTreatment::Distinct)
-            )
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn has_agg_expr(e: &Expr) -> bool {
-    // 深度优先找聚合函数名
-    match e {
-        Expr::Function(f) => {
-            // 窗口调用（sum() OVER(...)）不是全局聚合——每行出值，
-            // 不触发聚合路径（P0 修：原被当聚合 → 全局塌缩 1 行）
-            if f.over.is_some() {
-                return false;
-            }
-            let n = f.name.to_string().to_ascii_lowercase();
-            if matches!(n.as_str(), "count" | "sum" | "avg" | "min" | "max") {
-                return true;
-            }
-            fn_args(f).iter().any(|a| match a {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => has_agg_expr(e),
-                _ => false,
-            })
-        }
-        Expr::BinaryOp { left, right, .. } => has_agg_expr(left) || has_agg_expr(right),
-        Expr::Nested(i) => has_agg_expr(i),
-        // 与 collect_agg_calls 的 Cast 分支对称：count(*)::text 曾被当普通
-        // 表达式而报错（第七轮 R7-8）
-        Expr::Cast { expr, .. } => has_agg_expr(expr),
         _ => false,
     }
 }
@@ -184,9 +128,3 @@ pub fn rows_to_record_set(columns: &[ColumnMeta], rows: Vec<Vec<SqlValue>>) -> R
 // 架构评审止血：窗口函数诚实拒绝 + FROM/LIMIT 显式拒绝
 // ---------------------------------------------------------------------------
 
-pub(crate) fn fn_args_mut(f: &mut sqlparser::ast::Function) -> &mut [FunctionArg] {
-    match &mut f.args {
-        sqlparser::ast::FunctionArguments::List(l) => &mut l.args,
-        _ => &mut [] as &mut [FunctionArg],
-    }
-}

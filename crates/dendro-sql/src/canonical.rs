@@ -17,7 +17,7 @@
 //! 不可规范化的差异（不同谓词/不同列序/不同节点类型）保持可区分——
 //! 正式形式是判别性等价关系，不是语义包含。
 
-use crate::ir::plan::Plan;
+use crate::plan::Plan;
 use sqlparser::ast::Expr;
 
 /// 括号剥除：Expr::Nested 是表面语法（((x)) ≡ x）——正式形式消除。

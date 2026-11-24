@@ -1,0 +1,13 @@
+[package]
+name = "dendro-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dendro SQL frontend: parse / plan IR / rewrite / text IR (IO-free, engine-independent)"
+publish = false
+
+[dependencies]
+sqlparser = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

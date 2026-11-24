@@ -12,6 +12,9 @@ use sqlparser::ast::{
 };
 use std::collections::HashMap;
 
+#[allow(unused_imports)]
+pub(crate) use dendro_sql::scan::{eval_const, short_str_pub, short_str_pub as short_str};
+
 // ---------- 阶段0 拆分（架构审视 §3.1）：子模块 + 再导出 ----------
 // 纯移动零语义变更；子模块经 use super::* 互见，外部 scan::X 路径不变
 mod cte;
@@ -36,6 +39,7 @@ pub use scan_table::resolve_table;
 pub use scan_table::rows_to_batches;
 pub use scan_table::rows_to_batches_typed;
 pub(crate) use scan_table::*;
+#[allow(unused_imports)]
 pub(crate) use window::*;
 
 /// 扫描出来的表视图
@@ -857,14 +861,6 @@ fn try_point_early(
     }))
 }
 
-pub(crate) fn short_str_pub(s: &impl std::fmt::Display) -> String {
-    short_str(s)
-}
-
-fn short_str(s: &impl std::fmt::Display) -> String {
-    s.to_string().chars().take(40).collect()
-}
-
 pub(crate) fn describe_query(
     db: &Database,
     sess: &mut Session,
@@ -1046,11 +1042,6 @@ fn expr_ty(
         }
         _ => ColType::Utf8,
     }
-}
-
-pub(crate) fn eval_const(v: &Expr) -> Result<i64> {
-    let v = expr::eval(v, &[], &|_| None)?;
-    expr::as_i64(&v)
 }
 
 fn col_lookup(names: &[String]) -> impl Fn(&str) -> Option<usize> + '_ {

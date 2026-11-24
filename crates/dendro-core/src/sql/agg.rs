@@ -9,14 +9,8 @@ use sqlparser::ast::Expr;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct AggCall {
-    pub func: String, // count/sum/avg/min/max
-    pub arg: Option<Expr>,
-    pub distinct: bool,
-    pub is_star: bool,
-    pub display: String, // 原文，输出列名 & 求值期匹配
-}
+pub use dendro_sql::agg::AggCall;
+
 
 #[derive(Clone)]
 struct Accum {
