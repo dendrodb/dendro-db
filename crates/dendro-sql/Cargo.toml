@@ -9,5 +9,6 @@ publish = false
 [dependencies]
 sqlparser = { workspace = true }
 thiserror = { workspace = true }
-serde = { workspace = true }
+# rc：Catalog IR 的 ValueTypeBinding 以 Arc<ValueType> 共享定义（build 期解析完，不留名字）
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
