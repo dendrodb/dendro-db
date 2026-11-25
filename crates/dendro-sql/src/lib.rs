@@ -24,6 +24,7 @@ pub mod privs;
 pub mod scan;
 pub mod stmtir;
 pub mod text_util;
+pub mod validate;
 
 pub mod canonical;
 pub mod unparse;
@@ -50,4 +51,8 @@ pub use policy::{inject_statement, RowPolicy, SqlLiteral};
 pub use stmtir::{
     build_statement_ir, check_ir_access, is_ir_read_only, DdlKind, Effects, ScopeEvidence,
     SessionState, SessionTemps, Selection, StatementIr, StatementPlan, TableRef, WriteTarget,
+};
+pub use validate::{
+    validate_statement, CatalogStats, Diagnostic as ValidationDiagnostic, Severity as ValidationSeverity,
+    Validation,
 };

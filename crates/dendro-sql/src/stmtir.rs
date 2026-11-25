@@ -228,7 +228,7 @@ impl SessionTemps {
         self.keys.remove(&name.fold_key(self.fold));
     }
 
-    fn contains(&self, name: &TableName) -> bool {
+    pub fn contains(&self, name: &TableName) -> bool {
         self.keys.contains(&name.fold_key(self.fold))
     }
 }
@@ -240,7 +240,7 @@ impl SessionTemps {
 const TEMP_SCHEMAS: [&str; 2] = ["pg_temp", "temp"];
 
 /// 名字字符串 → TableName（dotted；保留原大小写，fold 由 provider 决定）
-fn parse_table_name(raw: &str) -> TableName {
+pub fn parse_table_name(raw: &str) -> TableName {
     let parts: Vec<&str> = raw.split('.').collect();
     match parts.as_slice() {
         [name] => TableName::simple(name.to_string()),
@@ -251,7 +251,7 @@ fn parse_table_name(raw: &str) -> TableName {
     }
 }
 
-fn syntax_temp(name: &TableName) -> bool {
+pub fn syntax_temp(name: &TableName) -> bool {
     name.schema
         .as_deref()
         .map(|s| TEMP_SCHEMAS.contains(&s.to_ascii_lowercase().as_str()))
