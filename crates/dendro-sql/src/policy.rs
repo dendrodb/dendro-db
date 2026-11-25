@@ -100,7 +100,7 @@ impl From<String> for SqlLiteral {
 pub fn inject_statement(stmt: &mut Statement, policy: &RowPolicy) -> Result<()> {
     match stmt {
         Statement::Query(q) => {
-            inject_query(q, &policy.predicate);
+            inject_query(q, &policy.predicate)?;
             Ok(())
         }
         Statement::Update(u) => {
@@ -119,30 +119,68 @@ pub fn inject_statement(stmt: &mut Statement, policy: &RowPolicy) -> Result<()> 
     }
 }
 
-fn inject_query(q: &mut Query, pred: &Expr) {
-    inject_setexpr(&mut q.body, pred);
+fn inject_query(q: &mut Query, pred: &Expr) -> Result<()> {
+    inject_setexpr(&mut q.body, pred)?;
     // CTE bodies are part of the same statement: a policy must not be
-    // bypassable through a CTE.  Inject into every CTE body as well.
+    // bypassable through a CTE.  Inject into every CTE body as well —
+    // including data-modifying CTEs (`WITH w AS (INSERT ... ) SELECT`),
+    // whose source query is a separate row origin.
     if let Some(with) = &mut q.with {
         for cte in &mut with.cte_tables {
-            inject_query(&mut cte.query, pred);
+            inject_query(&mut cte.query, pred)?;
         }
     }
+    Ok(())
 }
 
-fn inject_setexpr(se: &mut SetExpr, pred: &Expr) {
+fn inject_setexpr(se: &mut SetExpr, pred: &Expr) -> Result<()> {
     match se {
         SetExpr::Select(sel) => inject_select(sel, pred),
         SetExpr::Query(q) => inject_query(q, pred),
         SetExpr::SetOperation { left, right, .. } => {
-            inject_setexpr(left, pred);
-            inject_setexpr(right, pred);
+            inject_setexpr(left, pred)?;
+            inject_setexpr(right, pred)
         }
-        _ => {}
+        // Data-modifying statements in query position (PG writable CTEs):
+        // injecting only the outer SELECT would leave the DML source rows
+        // unfiltered — a bypass, not an unsupported shape.
+        SetExpr::Insert(stmt) => match stmt {
+            Statement::Insert(i) => match &mut i.source {
+                Some(src) => inject_query(src, pred),
+                // VALUES literal rows carry no source relation; write-side
+                // column population is the execution layer's contract.
+                None => Ok(()),
+            },
+            other => Err(crate::error::SqlError::not_supported(format!(
+                "policy injection for {other} in query position"
+            ))),
+        },
+        SetExpr::Update(stmt) => match stmt {
+            Statement::Update(u) => {
+                inject_update(u, pred);
+                Ok(())
+            }
+            other => Err(crate::error::SqlError::not_supported(format!(
+                "policy injection for {other} in query position"
+            ))),
+        },
+        SetExpr::Delete(stmt) => match stmt {
+            Statement::Delete(d) => {
+                inject_delete(d, pred);
+                Ok(())
+            }
+            other => Err(crate::error::SqlError::not_supported(format!(
+                "policy injection for {other} in query position"
+            ))),
+        },
+        SetExpr::Merge(_) => Err(crate::error::SqlError::not_supported(
+            "policy injection for MERGE in query position",
+        )),
+        _ => Ok(()),
     }
 }
 
-fn inject_select(sel: &mut Select, pred: &Expr) {
+fn inject_select(sel: &mut Select, pred: &Expr) -> Result<()> {
     let combined = match sel.selection.take() {
         Some(existing) => binary(existing, BinaryOperator::And, pred.clone()),
         None => pred.clone(),
@@ -152,17 +190,19 @@ fn inject_select(sel: &mut Select, pred: &Expr) {
     // a caller that references outer columns in the policy is rejected by
     // the executor's normal name resolution rather than silently bypassed.
     for twj in &mut sel.from {
-        inject_table_factor(&mut twj.relation, pred);
+        inject_table_factor(&mut twj.relation, pred)?;
         for join in &mut twj.joins {
-            inject_table_factor(&mut join.relation, pred);
+            inject_table_factor(&mut join.relation, pred)?;
         }
     }
+    Ok(())
 }
 
-fn inject_table_factor(tf: &mut TableFactor, pred: &Expr) {
+fn inject_table_factor(tf: &mut TableFactor, pred: &Expr) -> Result<()> {
     if let TableFactor::Derived { subquery, .. } = tf {
-        inject_query(subquery, pred);
+        inject_query(subquery, pred)?;
     }
+    Ok(())
 }
 
 fn inject_update(u: &mut Update, pred: &Expr) {
@@ -248,5 +288,21 @@ mod tests {
             crate::parse::parse_batch("INSERT INTO orders (id) VALUES (1)", SqlDialect::Sqlite)
                 .unwrap();
         assert!(inject_statement(&mut stmts[0], &RowPolicy::eq("tenant_id", "acme")).is_err());
+    }
+
+    /// 可写 CTE 的 DML 源行也是行来源：`WITH w AS (INSERT INTO t SELECT
+    /// .. FROM s) SELECT .. FROM w` 的 SELECT 侧注入之外，INSERT 的
+    /// source 查询必须同样注入——否则绕过（回归：`_ => {}` 静默跳过面）
+    #[test]
+    fn injects_into_writable_cte_source() {
+        let mut stmts = crate::parse::parse_batch(
+            "WITH w AS (INSERT INTO orders SELECT id, total FROM s WHERE total > 10) \
+             SELECT * FROM w",
+            SqlDialect::Pg,
+        )
+        .unwrap();
+        inject_statement(&mut stmts[0], &RowPolicy::eq("tenant_id", "acme")).unwrap();
+        let out = stmts[0].to_string();
+        assert_eq!(out.matches("tenant_id").count(), 2, "{out}");
     }
 }
