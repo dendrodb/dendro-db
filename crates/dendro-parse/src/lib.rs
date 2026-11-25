@@ -38,6 +38,7 @@ pub mod span;
 
 pub mod dialect;
 
+pub use dialect::pg;
 pub use dialect::slt;
 pub use error::ParseError;
 pub use span::Span;

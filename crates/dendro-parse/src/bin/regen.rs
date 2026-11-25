@@ -40,7 +40,8 @@ fn main() {
     });
     let res = match what.as_str() {
         "sqlite" => regen_sqlite(),
-        other => Err(format!("未知方言 {other}（支持：sqlite；pg/my 随 P1/P2 接入）")),
+        "pg" => regen_pg(),
+        other => Err(format!("未知方言 {other}（支持：sqlite、pg；my 随 P2 接入）")),
     };
     if let Err(e) = res {
         eprintln!("regen 失败: {e}");
@@ -949,6 +950,528 @@ fn regen_sqlite() -> Result<()> {
         keywords.len(),
         g.fallback.len(),
         g.wildcard
+    );
+    Ok(())
+}
+
+// ===========================================================================
+// pg 子流程：bison 直跑 gram.y → 提取表 + kwlist 关键字 + 规则元数据
+// ===========================================================================
+
+/// kwlist.h 的 PG_KEYWORD 提取：(小写关键字, token 名, 分类, bare-label)。
+fn extract_pg_keywords(src: &str) -> Result<Vec<(String, String, String, String)>> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let t = line.trim();
+        if !t.starts_with("PG_KEYWORD(\"") {
+            continue;
+        }
+        // 行形如 PG_KEYWORD("abort", ABORT_P, UNRESERVED_KEYWORD, BARE_LABEL)
+        let parts: Vec<&str> = t.split('"').collect();
+        // [0]=PG_KEYWORD( [1]=word [2]=, TOKEN, CAT, LABEL)
+        if parts.len() < 3 {
+            continue;
+        }
+        let word = parts[1];
+        let rest: Vec<&str> = parts[2].split(',').collect();
+        // rest[0]="", [1]=TOKEN, [2]=CAT, [3]=LABEL)
+        if rest.len() < 4 {
+            continue;
+        }
+        let tok = rest[1].trim();
+        let cat = rest[2].trim();
+        let label = rest[3].trim().trim_end_matches(')').trim();
+        out.push((word.to_string(), tok.to_string(), cat.to_string(), label.to_string()));
+    }
+    if out.is_empty() {
+        return Err("kwlist.h 未提取到关键字".into());
+    }
+    Ok(out)
+}
+
+/// gram.y 规则区扫描：产出 (lhs, rhs 符号名列表, C 动作原文) 顺序列表。
+/// 语义：`lhs: alt | alt ;`；`/* EMPTY */` 为空备选；`{...}` 为动作（平衡、
+/// 感知字符串/注释）；字符字面量 `'('` 保留原样为一个符号。
+fn scan_gram_rules(text: &str) -> Result<Vec<(String, Vec<String>, String)>> {
+    struct G {
+        s: Vec<u8>,
+        pos: usize,
+        line: usize,
+    }
+    impl G {
+        fn peek(&self) -> Option<u8> {
+            self.s.get(self.pos).copied()
+        }
+        fn peek2(&self) -> Option<u8> {
+            self.s.get(self.pos + 1).copied()
+        }
+        fn bump(&mut self) -> Option<u8> {
+            let c = self.peek()?;
+            self.pos += 1;
+            if c == b'\n' {
+                self.line += 1;
+            }
+            Some(c)
+        }
+        fn skip_trivia(&mut self) {
+            loop {
+                match self.peek() {
+                    Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') => {
+                        self.bump();
+                    }
+                    Some(b'/') if self.peek2() == Some(b'*') => {
+                        self.bump();
+                        self.bump();
+                        loop {
+                            match self.peek() {
+                                None => break,
+                                Some(b'*') if self.peek2() == Some(b'/') => {
+                                    self.bump();
+                                    self.bump();
+                                    break;
+                                }
+                                _ => {
+                                    self.bump();
+                                }
+                            }
+                        }
+                    }
+                    // 行注释（gram.y 规则区偶有 //）
+                    Some(b'/') if self.peek2() == Some(b'/') => {
+                        while let Some(c) = self.peek() {
+                            if c == b'\n' {
+                                break;
+                            }
+                            self.bump();
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        fn ident(&mut self) -> Option<String> {
+            self.skip_trivia();
+            let start = self.pos;
+            match self.peek() {
+                Some(c) if c.is_ascii_alphabetic() || c == b'_' => {}
+                _ => return None,
+            }
+            while let Some(c) = self.peek() {
+                if c.is_ascii_alphanumeric() || c == b'_' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            Some(String::from_utf8_lossy(&self.s[start..self.pos]).into_owned())
+        }
+        fn quoted_char(&mut self) -> Option<String> {
+            self.skip_trivia();
+            if self.peek() != Some(b'\'') {
+                return None;
+            }
+            let start = self.pos;
+            self.bump();
+            while let Some(c) = self.peek() {
+                self.bump();
+                if c == b'\'' {
+                    break;
+                }
+            }
+            Some(String::from_utf8_lossy(&self.s[start..self.pos]).into_owned())
+        }
+        fn skip_block(&mut self) -> Result<String> {
+            self.skip_trivia();
+            if self.peek() != Some(b'{') {
+                return Err(format!("第 {} 行: 期望 '{{'", self.line));
+            }
+            self.bump();
+            let start = self.pos;
+            let mut depth = 1usize;
+            let mut last = start;
+            loop {
+                match self.peek() {
+                    None => return Err("动作块未闭合".into()),
+                    Some(b'"') => {
+                        self.bump();
+                        while let Some(c) = self.peek() {
+                            if c == b'\\' {
+                                self.bump();
+                                self.bump();
+                            } else {
+                                self.bump();
+                                if c == b'"' {
+                                    break;
+                                }
+                            }
+                        }
+                        last = self.pos;
+                    }
+                    Some(b'\'') => {
+                        self.bump();
+                        while let Some(c) = self.peek() {
+                            if c == b'\\' {
+                                self.bump();
+                                self.bump();
+                            } else {
+                                self.bump();
+                                if c == b'\'' {
+                                    break;
+                                }
+                            }
+                        }
+                        last = self.pos;
+                    }
+                    Some(b'/') if self.peek2() == Some(b'*') => {
+                        self.bump();
+                        self.bump();
+                        loop {
+                            match self.peek() {
+                                None => break,
+                                Some(b'*') if self.peek2() == Some(b'/') => {
+                                    self.bump();
+                                    self.bump();
+                                    break;
+                                }
+                                _ => {
+                                    self.bump();
+                                }
+                            }
+                        }
+                        last = self.pos;
+                    }
+                    Some(b'{') => {
+                        self.bump();
+                        depth += 1;
+                        last = self.pos;
+                    }
+                    Some(b'}') => {
+                        self.bump();
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        last = self.pos;
+                    }
+                    Some(_) => {
+                        self.bump();
+                        last = self.pos;
+                    }
+                }
+            }
+            Ok(String::from_utf8_lossy(&self.s[start..last]).into_owned())
+        }
+    }
+    // 定位规则区：第二个行首 `%%`
+    let mut marks = Vec::new();
+    for (i, l) in text.lines().enumerate() {
+        if l.trim() == "%%" {
+            marks.push(i);
+        }
+    }
+    if marks.len() < 2 {
+        return Err("gram.y 缺少 %% 分隔".into());
+    }
+    // 规则区 = 第一个 %% 之后、第二个 %% 之前
+    let head: usize = text.lines().take(marks[0] + 1).map(|l| l.len() + 1).sum();
+    let tail: usize = head + text.lines().skip(marks[0] + 1).take(marks[1] - marks[0]).map(|l| l.len() + 1).sum::<usize>();
+    let body = &text[head..tail];
+    let mut g = G { s: body.as_bytes().to_vec(), pos: 0, line: marks[0] + 2 };
+    let mut out: Vec<(String, Vec<String>, String)> = Vec::new();
+    // 状态机：expect_lhs 后为 lhs；`|` 冲刷备选并保留 lhs；`;` 冲刷并复位
+    let mut lhs = String::new();
+    let mut have_lhs = false;
+    let mut cur_rhs: Vec<String> = Vec::new();
+    let mut cur_action = String::new();
+    macro_rules! flush {
+        () => {
+            if have_lhs {
+                out.push((lhs.clone(), std::mem::take(&mut cur_rhs), std::mem::take(&mut cur_action)));
+            }
+        };
+    }
+    loop {
+        g.skip_trivia();
+        // 规则区结束：行首 %%（其后是 C 尾部）
+        let at_line_start = g.pos == 0 || g.s[g.pos - 1] == b'\n';
+        if at_line_start && g.s[g.pos..].starts_with(b"%%") {
+            break;
+        }
+        match g.peek() {
+            None => {
+                flush!(); // 末条规则可能无分号结尾
+                break;
+            }
+            Some(b'%') => {
+                // %prec/%empty 等行内指令：读到行尾
+                while let Some(c) = g.peek() {
+                    if c == b'\n' {
+                        break;
+                    }
+                    g.bump();
+                }
+            }
+            // 字符字面量 ';'（字节 0x27 0x3B 0x27 = 引号-分号-引号）
+            // 与规则结束的裸分号 ';'(0x3B) 区分
+            Some(b';') if g.s[g.pos..].starts_with(b"\x27\x3b\x27") => {
+                let q = g.quoted_char().expect("';'");
+                if have_lhs {
+                    cur_rhs.push(q);
+                } else {
+                    lhs = q;
+                    have_lhs = true;
+                }
+            }
+            Some(b':') if g.s[g.pos..].starts_with(b"\x27\x3a\x27") => {
+                let q = g.quoted_char().expect("':'");
+                if have_lhs {
+                    cur_rhs.push(q);
+                } else {
+                    lhs = q;
+                    have_lhs = true;
+                }
+            }
+            Some(b';') => {
+                g.bump();
+                flush!();
+                lhs.clear();
+                have_lhs = false;
+            }
+            Some(b'|') => {
+                g.bump();
+                flush!();
+            }
+            Some(b':') => {
+                g.bump(); // lhs 之后的冒号
+            }
+            Some(b'{') => {
+                let a = g.skip_block()?.trim().to_string();
+                cur_action = a;
+            }
+            Some(_) => {
+                // 注意：顺序求值（先 ident 后 quoted_char）——历史上元组同时求值
+                // 出现过行为分歧，顺序版本经 3285 条规则交叉校验
+                let sym = if let Some(i) = g.ident() {
+                    i
+                } else if let Some(q) = g.quoted_char() {
+                    q
+                } else {
+                    return Err(format!(
+                        "第 {} 行: 规则区无法解析的符号（上下文 {:?}）",
+                        g.line,
+                        String::from_utf8_lossy(
+                            &g.s[g.pos..(g.pos + 24).min(g.s.len())]
+                        )
+                    ));
+                };
+                if have_lhs {
+                    cur_rhs.push(sym);
+                } else {
+                    lhs = sym;
+                    have_lhs = true;
+                }
+            }
+        }
+    }
+    flush!();
+    Ok(out)
+}
+
+fn regen_pg() -> Result<()> {
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let gram_dir = crate_dir.join("grammar/pg");
+    let out_dir = std::env::temp_dir().join("dendro-parse-regen/pg");
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+    // 1. bison 直跑 gram.y
+    let gram_y = out_dir.join("gram.y");
+    fs::copy(gram_dir.join("gram.y"), &gram_y).map_err(|e| e.to_string())?;
+    let tab_c = out_dir.join("gram.tab.c");
+    let output = Command::new("bison")
+        .arg("-o")
+        .arg(&tab_c)
+        .arg(&gram_y)
+        .output()
+        .map_err(|e| format!("调用 bison 失败: {e}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    print!("{stderr}");
+    if !output.status.success() {
+        return Err(format!("bison 失败（exit {:?}）", output.status.code()));
+    }
+    if stderr.contains("conflict") {
+        return Err("bison 报告冲突（gram.y 声明 %expect 0，出现冲突即上游变化）".into());
+    }
+    let c = fs::read_to_string(&tab_c).map_err(|e| e.to_string())?;
+
+    // 2. 提取表
+    let yytname = extract_str_array(&c, "yytname")?;
+    let yydefact = extract_int_array(&c, "yydefact")?;
+    let yydefgoto = extract_int_array(&c, "yydefgoto")?;
+    let yypact = extract_int_array(&c, "yypact")?;
+    let yypgoto = extract_int_array(&c, "yypgoto")?;
+    let yytable = extract_int_array(&c, "yytable")?;
+    let yycheck = extract_int_array(&c, "yycheck")?;
+    let yyr1 = extract_int_array(&c, "yyr1")?;
+    let yyr2 = extract_int_array(&c, "yyr2")?;
+    let yytranslate = extract_int_array(&c, "yytranslate")?;
+
+    let yypact_ninf = extract_const(&c, "YYPACT_NINF").ok_or("提取 YYPACT_NINF 失败")?;
+    let yytable_ninf = extract_const(&c, "YYTABLE_NINF").unwrap_or(0);
+    let yyntokens = extract_const(&c, "YYNTOKENS").ok_or("提取 YYNTOKENS 失败")?;
+    let yynrules = extract_const(&c, "YYNRULES").ok_or("提取 YYNRULES 失败")?;
+    let yynnnts = extract_const(&c, "YYNNTS").ok_or("提取 YYNNTS 失败")?;
+    let yynstates = extract_const(&c, "YYNSTATES").ok_or("提取 YYNSTATES 失败")?;
+    let yylast = extract_const(&c, "YYLAST").ok_or("提取 YYLAST 失败")?;
+    let yymaxutok = extract_const(&c, "YYMAXUTOK").ok_or("提取 YYMAXUTOK 失败")?;
+    let yyundeftok = extract_const(&c, "YYUNDEFTOK").unwrap_or(2);
+    let yyterror = extract_const(&c, "YYTERROR").unwrap_or(1);
+
+    // 3. kwlist 关键字
+    let kw_src = fs::read_to_string(gram_dir.join("kwlist.h")).map_err(|e| e.to_string())?;
+    let keywords = extract_pg_keywords(&kw_src)?;
+    for (_, tok, _, _) in &keywords {
+        if !yytname.iter().any(|n| n == tok) {
+            return Err(format!("关键字 token {tok} 不在 yytname 中"));
+        }
+    }
+
+    // 4. 规则元数据（gram.y 规则区）
+    let gram_src = fs::read_to_string(gram_dir.join("gram.y")).map_err(|e| e.to_string())?;
+    let rules = scan_gram_rules(&gram_src)?;
+    // bison 3.8.2 规则编号：规则 1 = $accept（yyr2[1]=2 个符号），用户规则 2..N。
+    // 用户规则 i（0-based，共 YYNRULES-1 条）对应 bison 规则 i+2、yyr1[i+2]。
+    if rules.len() as i64 != yynrules - 1 {
+        return Err(format!(
+            "gram.y 扫描规则数 {} != bison 用户规则数 {}（YYNRULES-1，漂移拒绝）",
+            rules.len(),
+            yynrules - 1
+        ));
+    }
+    for (i, (lhs, rhs, _)) in rules.iter().enumerate() {
+        let r = i + 2;
+        let lhs_sym = yyr1[r] as usize;
+        let name = yytname.get(lhs_sym).map(|x| x.as_str()).unwrap_or("?");
+        if name != lhs {
+            return Err(format!("规则 {r} LHS 不一致: bison={name} ours={lhs}"));
+        }
+        if yyr2[r] as usize != rhs.len() {
+            let mine = format!("{} ::= {}", lhs, rhs.join(" "));
+            return Err(format!(
+                "规则 {r} RHS 长度不一致: bison={} ours={} | ours-text: {mine}",
+                yyr2[r],
+                rhs.len()
+            ));
+        }
+    }
+
+    // ---- tables_gen.rs ----
+    let mut tg = String::new();
+    tg.push_str("//! bison 3.8.2 生成的 LALR 表数据（gram.y @ REL_16_STABLE，机械提取，勿手改）。\n");
+    tg.push_str("//! 查表语义见 src/dialect/pg/engine.rs（bison 风格：yytranslate 外部码→符号号）。\n");
+    tg.push_str("//! 再生成：cargo run -p dendro-parse --bin regen -- pg\n\n");
+    tg.push_str("// clang-format off\n");
+    tg.push_str("#![allow(clippy::all)]\n\n");
+    tg.push_str(&fmt_strs("YYTNAME", &yytname));
+    // PG 的 yypact 声明为 int（值域超 i16），统一用 i32 承载
+    tg.push_str(&fmt_ints(
+        "YYTRANSLATE",
+        "i32",
+        &yytranslate.iter().map(|&v| v as i64).collect::<Vec<_>>(),
+    ));
+    tg.push_str(&fmt_ints("YYDEFACT", "i32", &yydefact));
+    tg.push_str(&fmt_ints("YYDEFGOTO", "i32", &yydefgoto));
+    tg.push_str(&fmt_ints("YYPACT", "i32", &yypact));
+    tg.push_str(&fmt_ints("YYPGOTO", "i32", &yypgoto));
+    tg.push_str(&fmt_ints("YYTABLE", "i32", &yytable));
+    tg.push_str(&fmt_ints("YYCHECK", "i32", &yycheck));
+    tg.push_str(&fmt_ints(
+        "YYR1",
+        "u16",
+        &yyr1.iter().map(|&v| v as i64).collect::<Vec<_>>(),
+    ));
+    tg.push_str(&fmt_ints(
+        "YYR2",
+        "u8",
+        &yyr2.iter().map(|&v| v as i64).collect::<Vec<_>>(),
+    ));
+    for (nm, v) in [
+        ("YYPACT_NINF", yypact_ninf),
+        ("YYTABLE_NINF", yytable_ninf),
+        ("YYNTOKENS", yyntokens),
+        ("YYNNTS", yynnnts),
+        ("YYNRULES", yynrules),
+        ("YYNSTATES", yynstates),
+        ("YYLAST", yylast),
+        ("YYMAXUTOK", yymaxutok),
+        ("YYUNDEFTOK", yyundeftok),
+        ("YYTERROR", yyterror),
+    ] {
+        let _ = writeln!(tg, "pub const {nm}: i32 = {v};");
+    }
+    fs::write(crate_dir.join("src/dialect/pg/tables_gen.rs"), tg).map_err(|e| e.to_string())?;
+
+    // ---- keywords_gen.rs ----
+    let mut kg = String::new();
+    kg.push_str("//! 关键字表（从 grammar/pg/kwlist.h 机械提取，勿手改）。\n");
+    kg.push_str("//! (小写关键字, token 名, 分类, bare-label)；ScanKeywordLookup 语义：\n");
+    kg.push_str("//! ASCII 大小写不敏感整词匹配，未命中 → IDENT。\n\n");
+    kg.push_str("#![allow(clippy::all)]\n\n");
+    kg.push_str("pub static KEYWORDS: &[(&str, &str, &str, &str)] = &[\n");
+    for chunk in keywords
+        .iter()
+        .map(|(w, tk, c, l)| format!("({w:?}, {tk:?}, {c:?}, {l:?}),"))
+        .collect::<Vec<_>>()
+        .chunks(3)
+    {
+        kg.push_str("    ");
+        for k in chunk {
+            kg.push_str(k);
+            kg.push(' ');
+        }
+        kg.push('\n');
+    }
+    kg.push_str("];\n");
+    fs::write(crate_dir.join("src/dialect/pg/keywords_gen.rs"), kg).map_err(|e| e.to_string())?;
+
+    // ---- rules_gen.rs ----
+    let mut rg = String::new();
+    rg.push_str("//! 规则元数据（gram.y 规则区机械提取，勿手改）：规则号常量、规则文本、C 动作。\n");
+    rg.push_str("//! 编号 = bison 用户规则号 1..YYNRULES（yyr1[1..] 交叉校验）。\n\n");
+    rg.push_str("#![allow(clippy::all)]\n\n");
+    let mut per_lhs: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut names = Vec::new();
+    for (lhs, _, _) in &rules {
+        let e = per_lhs.entry(lhs.as_str()).or_insert(0);
+        *e += 1;
+        names.push(format!("R_{}_{}", rust_ident(lhs), e));
+    }
+    for (i, n) in names.iter().enumerate() {
+        let _ = writeln!(rg, "pub const {}: i32 = {};", n, i + 1);
+    }
+    rg.push('\n');
+    let mut texts = Vec::new();
+    let mut acts = Vec::new();
+    for (lhs, rhs, act) in &rules {
+        let mut t = format!("{lhs}:");
+        for (i, sym) in rhs.iter().enumerate() {
+            if i > 0 {
+                t.push(' ');
+            }
+            t.push_str(sym);
+        }
+        if rhs.is_empty() {
+            t.push_str(" /* EMPTY */");
+        }
+        texts.push(t);
+        acts.push(act.trim().to_string());
+    }
+    rg.push_str(&fmt_strs("RULE_TEXT", &texts));
+    rg.push_str(&fmt_strs("RULE_C_ACTION", &acts));
+    fs::write(crate_dir.join("src/dialect/pg/rules_gen.rs"), rg).map_err(|e| e.to_string())?;
+
+    println!(
+        "pg 表提取完成：{} 终端（yytname）/ {} 规则 / {} 状态 / 关键字 {} 条 / acttab {}",
+        yyntokens, yynrules, yynstates, keywords.len(), yytable.len()
     );
     Ok(())
 }
