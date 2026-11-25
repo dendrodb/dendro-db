@@ -132,19 +132,44 @@ fn schema_session_local() -> StatementClass {
     }
 }
 
-/// 只读门的放行策略旋钮。分类出事实（[`StatementClass`]），策略定
-/// 放行——两个标志位对应两种真实部署语义：
+/// 只读门的放行策略旋钮。分类出事实（[`StatementClass`]），策略定放行
+/// ——两个标志位对应两种真实部署语义的**拆分**（PG 对二者的态度相反）：
 ///
-/// - 默认（全 false）= **PG 语义**：只读事务拒绝 temp DDL；
-/// - `allow_session_local = true` = **MySQL 只读副本语义**：
-///   `CREATE TEMPORARY TABLE` 放行（binlog 忽略临时表，副本数据面
-///   不变）。
+/// - **PG 只读事务**：拒绝 temp DDL（`CREATE TEMP TABLE` → 25006），
+///   但**允许写已存在的 temp 表**——`postgres()` = `{temp_ddl: false,
+///   temp_dml: true}`；
+/// - **MySQL 只读副本**：两者皆可（binlog 忽略临时表，副本数据面不变）
+///   ——`mysql_replica()` = 全 true；
+/// - 默认（全 false）= 最严合同：当前快门行为，零变化。
+///
+/// `allow_temp_dml` 只被 IR 门消费——AST 快门看不见目标作用域，**只拒
+/// 不放**（快门合同不变）；IR 门凭 WriteTarget 的 SessionLocal 事实放行。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct GatePolicy {
-    /// Schema 类 session_local 写（CREATE TEMP TABLE / DROP TEMPORARY
-    /// TABLE）是否放行。放行时仍不进 [`is_read_only`]——它仍是写，
-    /// 路由到允许 temp 的连接池，不是副本只读池
-    pub allow_session_local: bool,
+    /// Schema 类 temp 写（CREATE TEMP TABLE / DROP TEMPORARY TABLE /
+    /// SELECT INTO TEMP——建表语义归此格）
+    pub allow_temp_ddl: bool,
+    /// 数据面 temp 写（INSERT/UPDATE/DELETE 已存在的 temp 表）——
+    /// 仅 IR 门消费（需要 scope 事实）
+    pub allow_temp_dml: bool,
+}
+
+impl GatePolicy {
+    /// PG 只读事务语义：拒 temp DDL、允许写已有 temp 表
+    pub fn postgres() -> Self {
+        Self {
+            allow_temp_ddl: false,
+            allow_temp_dml: true,
+        }
+    }
+
+    /// MySQL 只读副本语义：temp DDL/DML 皆可（binlog 忽略临时表）
+    pub fn mysql_replica() -> Self {
+        Self {
+            allow_temp_ddl: true,
+            allow_temp_dml: true,
+        }
+    }
 }
 
 /// Query 全树只读性走查。DML 只出现在两处 Query 内形态：body 的
@@ -371,7 +396,7 @@ pub fn check_access_policy(
         let allowed = !c.locking
             && match c.class {
                 StmtClass::ReadOnly | StmtClass::TxnControl | StmtClass::SessionControl => true,
-                StmtClass::Schema => c.session_local && policy.allow_session_local,
+                StmtClass::Schema => c.session_local && policy.allow_temp_ddl,
                 StmtClass::Write | StmtClass::Utility => false,
             };
         if !allowed {
@@ -547,7 +572,7 @@ mod tests {
     }
 
     /// temp DDL：分类出 session_local 事实标志，放行与否是策略——
-    /// 默认 PG 语义拒绝；MySQL 只读副本语义（allow_session_local）放行
+    /// 默认最严合同拒绝；mysql_replica() 语义（allow_temp_ddl）放行
     #[test]
     fn session_local_ddl_is_policy_decided() {
         let stmts = parse("CREATE TEMP TABLE scratch (id INT)", SqlDialect::Pg);
@@ -558,7 +583,8 @@ mod tests {
         assert!(check_access(&stmts, AccessMode::ReadOnly).is_err());
         // MySQL 副本语义：放行——但仍不作读批路由（它仍是写）
         let policy = GatePolicy {
-            allow_session_local: true,
+            allow_temp_ddl: true,
+            allow_temp_dml: true,
         };
         assert!(check_access_policy(&stmts, AccessMode::ReadOnly, &policy).is_ok());
         assert!(!is_read_only(&stmts));

@@ -57,7 +57,7 @@ for (table, bits) in required_privs(&q) { /* audit / ACL */ }
 use dendro_sql::access::{check_access, check_access_policy, is_read_only, AccessMode, GatePolicy};
 check_access(&stmts, AccessMode::ReadOnly)?;   // 25006 on any write (writable-CTE aware)
 // MySQL read-replica semantics: allow CREATE TEMPORARY TABLE on a read-only conn.
-check_access_policy(&stmts, AccessMode::ReadOnly, &GatePolicy { allow_session_local: true })?;
+check_access_policy(&stmts, AccessMode::ReadOnly, &GatePolicy::mysql_replica())?;
 if is_read_only(&stmts) { /* route to replica pool */ }
 ```
 

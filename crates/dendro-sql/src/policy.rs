@@ -93,10 +93,14 @@ impl From<String> for SqlLiteral {
 /// Inject a mandatory predicate into a statement.
 ///
 /// Covered shapes: SELECT (including both sides of UNION/EXCEPT/INTERSECT and
-/// parenthesised queries), UPDATE, DELETE.  INSERT is intentionally not
-/// rewritten: a row policy on writes belongs in the execution layer's column
-/// population, not in a WHERE clause.  Unsupported shapes return an error
-/// rather than silently passing through.
+/// parenthesised queries), UPDATE, DELETE, plus **capture-query DDL** —
+/// CREATE VIEW and CREATE TABLE AS.  Their wrapped queries execute later by
+/// other means; without injection the base tables never appear in a later
+/// statement's text, which is exactly the bypass the plan-level contract
+/// exists to prevent (DESIGN-catalog-statement-ir.md §3).  INSERT is
+/// intentionally not rewritten: a row policy on writes belongs in the
+/// execution layer's column population, not in a WHERE clause.  Unsupported
+/// shapes return an error rather than silently passing through.
 pub fn inject_statement(stmt: &mut Statement, policy: &RowPolicy) -> Result<()> {
     match stmt {
         Statement::Query(q) => {
@@ -109,6 +113,16 @@ pub fn inject_statement(stmt: &mut Statement, policy: &RowPolicy) -> Result<()> 
         }
         Statement::Delete(d) => {
             inject_delete(d, &policy.predicate);
+            Ok(())
+        }
+        Statement::CreateView(cv) => {
+            inject_query(&mut cv.query, &policy.predicate)?;
+            Ok(())
+        }
+        Statement::CreateTable(ct) => {
+            if let Some(q) = &mut ct.query {
+                inject_query(q, &policy.predicate)?;
+            }
             Ok(())
         }
         Statement::Explain { statement, .. } => inject_statement(statement, policy),
@@ -280,6 +294,42 @@ mod tests {
         inject_statement(&mut stmts[0], &RowPolicy::eq("tenant_id", "acme")).unwrap();
         let out = stmts[0].to_string();
         assert!(out.contains("tenant_id = 'acme'"), "{out}");
+    }
+
+    /// 捕获查询的 DDL 是策略边界：视图体/CTAS 的包装查询会被换一种方式
+    /// 执行，语句文本里没有基表名——不注入即绕过（DESIGN §3）
+    #[test]
+    fn injects_into_capture_query_ddl() {
+        let mut stmts = crate::parse::parse_batch(
+            "CREATE VIEW v AS SELECT * FROM orders WHERE region = 'cn'",
+            SqlDialect::Pg,
+        )
+        .unwrap();
+        inject_statement(&mut stmts[0], &RowPolicy::eq("tenant_id", "acme")).unwrap();
+        let out = stmts[0].to_string();
+        // 视图体内既有 WHERE 与策略谓词同时存在（AND 合取）
+        assert!(out.contains("tenant_id = 'acme'"), "{out}");
+        assert!(out.contains("region = 'cn'"), "{out}");
+
+        // CTAS：包装查询同样注入
+        let mut stmts = crate::parse::parse_batch(
+            "CREATE TABLE t2 AS SELECT id FROM orders",
+            SqlDialect::Pg,
+        )
+        .unwrap();
+        inject_statement(&mut stmts[0], &RowPolicy::eq("tenant_id", "acme")).unwrap();
+        let out = stmts[0].to_string();
+        assert!(out.contains("tenant_id = 'acme'"), "{out}");
+
+        // 视图体内的 UNION/CTE 全覆盖（与 SELECT 同一走查链）
+        let mut stmts = crate::parse::parse_batch(
+            "CREATE VIEW v AS WITH w AS (SELECT * FROM orders) SELECT * FROM w UNION SELECT * FROM orders",
+            SqlDialect::Pg,
+        )
+        .unwrap();
+        inject_statement(&mut stmts[0], &RowPolicy::eq("tenant_id", "acme")).unwrap();
+        let out = stmts[0].to_string();
+        assert!(out.matches("tenant_id = 'acme'").count() >= 3, "{out}");
     }
 
     #[test]

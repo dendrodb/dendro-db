@@ -73,9 +73,7 @@ fn ir_gate_matches_ast_gate_on_corpus() {
 fn session_local_knob_keeps_parity() {
     let meta = InMemoryCatalog::new(true);
     let temps = SessionTemps::default();
-    let policy = GatePolicy {
-        allow_session_local: true,
-    };
+    let policy = GatePolicy::mysql_replica();
     for sql in [
         "CREATE TEMP TABLE scratch (id INT)",
         "CREATE TEMP TABLE t2 AS SELECT * FROM t",

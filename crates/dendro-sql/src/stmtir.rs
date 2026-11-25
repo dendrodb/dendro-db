@@ -21,13 +21,14 @@
 //! 受保护表清单，待 G1.5-full 接 policy provider）。
 //!
 //! 已知 lite 侧行（诚实记录）：
-//! - 写语句在只读端点**无条件拒绝**（含 temp 写）——与 AST 快门同向；
-//!   PG"只读事务允许写 temp 表"的语义需要 GatePolicy 拆
-//!   temp-DDL/temp-DML 两格后再开（设计 §3）；
+//! - 写语句的 temp 放行按 GatePolicy 两格：数据面 temp 写
+//!   （`allow_temp_dml`——仅 IR 门消费，AST 快门看不见作用域）与建表
+//!   语义（`allow_temp_ddl`，SELECT INTO TEMP 同归此格）；Shared/
+//!   Unknown 目标写永不放行（快门同向）；
 //! - MERGE/COPY/PREPARE/游标未建模（`Other` 面，门裁决仍与快门同向）；
 //!   `session_state` 亲和延后；
-//! - `captures_query=true` 只打标——视图体内的 RowPolicy 注入是
-//!   G1.5-full 必做。
+//! - `captures_query=true` 打标 + CreateView/CTAS 的 RowPolicy 体注入
+//!   已覆盖（policy.rs），网关侧派发接线待接。
 
 use sqlparser::ast::{ObjectName, Query, SetExpr, Statement, TableObject};
 
@@ -750,11 +751,14 @@ fn first_keyword(stmt: &Statement) -> String {
 /// IR 门：消费 [`StatementIr::effects`]（权威事实），只读端点裁决。
 /// **整批同门**由调用方逐语句循环保证。
 ///
-/// lite 合同（与 AST 快门同向，见模块头"已知 lite 侧行"）：
-/// - 写目标非空 → 拒绝（**含 temp 写**——GatePolicy 拆 temp-DDL/temp-DML
-///   两格后再开 PG 的"只读事务可写 temp"语义）；
-/// - schema 变更 → 拒绝，除非 creates_session_local（语法证据）+ 策略放行
-///   （MySQL 只读副本的 temp DDL 语义）；
+/// 合同（默认策略下与 AST 快门同向；旋钮放行是 IR 独有事实的授权，
+/// 见模块头"已知 lite 侧行"）：
+/// - 写目标非空：数据面 temp 写（全部目标 SessionLocal——语法/会话
+///   登记事实）由 `allow_temp_dml` 放行（PG 只读事务允许写已有 temp
+///   表）；建表语义（SELECT INTO TEMP，creates_session_local 语法证据）
+///   归 `allow_temp_ddl`；**Shared/Unknown 目标写永不放行**（快门同向）；
+/// - schema 变更 → 拒绝，除非 creates_session_local（语法证据）+
+///   `allow_temp_ddl`（MySQL 只读副本的 temp DDL 语义）；
 /// - 锁读 → 拒绝（PG 语义）；
 /// - `Other` 面只拒不放：ReadOnly/TxnControl/SessionControl 放行，其余拒绝。
 pub fn check_ir_access(ir: &StatementIr, mode: AccessMode, policy: &GatePolicy) -> Result<()> {
@@ -769,9 +773,17 @@ pub fn check_ir_access(ir: &StatementIr, mode: AccessMode, policy: &GatePolicy) 
     };
     let e = &ir.effects;
     if !e.writes.is_empty() {
-        return deny(ir.kind.as_str());
+        let all_session_local = e.writes.iter().all(|w| w.scope == ScopeRef::SessionLocal);
+        let allowed = (if e.creates_session_local {
+            policy.allow_temp_ddl
+        } else {
+            policy.allow_temp_dml
+        }) && all_session_local;
+        if !allowed {
+            return deny(ir.kind.as_str());
+        }
     }
-    if e.mutates_schema && !(e.creates_session_local && policy.allow_session_local) {
+    if e.mutates_schema && !(e.creates_session_local && policy.allow_temp_ddl) {
         return deny(ir.kind.as_str());
     }
     if e.locking {
@@ -946,14 +958,23 @@ mod tests {
         // temp DDL：默认拒绝 / 副本策略放行
         let tmp = build("CREATE TEMP TABLE scratch (id INT)", &meta, &temps);
         assert!(check_ir_access(&tmp, AccessMode::ReadOnly, &GatePolicy::default()).is_err());
-        assert!(check_ir_access(
-            &tmp,
-            AccessMode::ReadOnly,
-            &GatePolicy {
-                allow_session_local: true
-            }
-        )
-        .is_ok());
+        assert!(check_ir_access(&tmp, AccessMode::ReadOnly, &GatePolicy::mysql_replica()).is_ok());
+
+        // PG 语义两格拆分：拒 temp DDL、允许写已存在的 temp 表
+        //（会话登记提供 scope 事实——AST 快门看不见，故此放行是 IR 权威）
+        let mut pg_temps = SessionTemps::new(true);
+        pg_temps.register(&TableName::simple("scratch"));
+        let pg_policy = GatePolicy::postgres();
+        let ins_tmp = build("INSERT INTO scratch VALUES (1)", &meta, &pg_temps);
+        assert!(check_ir_access(&ins_tmp, AccessMode::ReadOnly, &GatePolicy::default()).is_err());
+        assert!(check_ir_access(&ins_tmp, AccessMode::ReadOnly, &pg_policy).is_ok());
+        // SELECT INTO TEMP 是建表语义：PG 语义下仍拒绝（temp_ddl 格）
+        let into_tmp = build("SELECT * INTO TEMP TABLE t3 FROM orders", &meta, &pg_temps);
+        assert!(check_ir_access(&into_tmp, AccessMode::ReadOnly, &pg_policy).is_err());
+        assert!(check_ir_access(&into_tmp, AccessMode::ReadOnly, &GatePolicy::mysql_replica()).is_ok());
+        // Shared 目标写在任何旋钮下都不放行
+        let ins_shared = build("INSERT INTO orders VALUES (1)", &meta, &pg_temps);
+        assert!(check_ir_access(&ins_shared, AccessMode::ReadOnly, &pg_policy).is_err());
 
         // 路由：纯读批 ro；session 控制混入即 rw（与 access::is_read_only 对齐）
         let mut irs = Vec::new();
