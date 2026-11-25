@@ -1,0 +1,2 @@
+(batch
+(cmd (select (list (TK_FUNCTION "sum" (list (TK_ID "v")) (window (frame ROWS (PRECEDING (TK_INTEGER "1")) AND CURRENT-ROW EXCLUDE CURRENT-ROW))))) (from (src (item table "wt"))))))

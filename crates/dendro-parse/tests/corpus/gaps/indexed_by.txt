@@ -1,0 +1,2 @@
+(batch
+(cmd (select (list (TK_ASTERISK)) (from (src (item table "t" INDEXED-BY "i"))) (where (TK_GT (TK_ID "x") (TK_INTEGER "0"))))))

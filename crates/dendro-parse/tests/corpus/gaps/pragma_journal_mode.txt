@@ -1,0 +1,2 @@
+(batch
+(cmd (pragma None."journal_mode" = (TK_ID "WAL"))))
