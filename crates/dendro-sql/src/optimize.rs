@@ -1033,7 +1033,7 @@ fn collect_scope_expr(e: &Expr, factors: &mut Vec<String>, prefixes: &mut Vec<St
                     sqlparser::ast::FunctionArgExpr::Expr(inner),
                 ) = a
                 {
-                    collect_scope_expr(&inner, factors, prefixes);
+                    collect_scope_expr(inner, factors, prefixes);
                 }
             }
         }

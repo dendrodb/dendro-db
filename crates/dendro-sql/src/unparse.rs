@@ -393,7 +393,7 @@ pub fn raw_plan(sql: &str, dialect: SqlDialect) -> Result<Plan> {
     // 纯前端口径：不做 lower_subqueries（它需要 db 上下文做表内联；
     // 子查询谓词原样透传进计划——比 eval_query 链更原始一层）。
     // build_plan 失败本身即前端证据，诚实上抛。
-    Ok(crate::plan::build_plan(&q)?)
+    crate::plan::build_plan(&q)
 }
 
 /// dump：SQL → 未优化 IR 文本（`dendro ir` 同源）

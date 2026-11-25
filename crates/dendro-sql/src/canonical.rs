@@ -146,10 +146,12 @@ pub fn canonicalize(p: &Plan) -> Plan {
             // 规则 2b：混合通配投影 × 窗口——`SELECT *, win() OVER ...` 是
             // SQL 表达窗口调用的必然表面形态（build_plan 恒生成），窗口
             // 节点本身透传输入列，混合投影可消解
-            if *wildcard && !exprs.is_empty() && prefixes.is_empty() {
-                if matches!(inner, Plan::Window { .. }) {
-                    return inner;
-                }
+            if *wildcard
+                && !exprs.is_empty()
+                && prefixes.is_empty()
+                && matches!(inner, Plan::Window { .. })
+            {
+                return inner;
             }
             // 规则 4：Project∘Project 内联（内层非通配纯表达式）
             if let Plan::Project {
@@ -290,7 +292,7 @@ pub fn canonicalize(p: &Plan) -> Plan {
     // 折叠可能使外层再次匹配规则（如 Project 剥除后暴露 Project∘Project）
     // ——一次再入即可覆盖本模块规则系的复合（规则都是收缩性的）
     let c2 = fixup_once(&c);
-    if std::mem::discriminant(&c) == std::mem::discriminant(&c2) && &c == &c2 {
+    if std::mem::discriminant(&c) == std::mem::discriminant(&c2) && c == c2 {
         c
     } else {
         canonicalize(&c2)
