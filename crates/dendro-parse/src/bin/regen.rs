@@ -538,21 +538,23 @@ fn extract_const(c: &str, name: &str) -> Option<i64> {
     v.trim().trim_end_matches('U').parse::<i64>().ok()
 }
 
-/// 定位 `name[]` 数组体（兼容 `= {` 与 `=\n{` 两种排版）。
+/// 定位 `name[]` 数组体：要求 `name[]` 与 '=' 之间只有空白（排除注释中的
+/// 同名引用），'=' 与 '{' 之间同样只有空白（兼容 `= {` 与 `=\n{` 排版）。
 fn find_array_body<'a>(c: &'a str, name: &str) -> Option<&'a str> {
     let decl = format!("{name}[]");
     let mut from = 0usize;
     loop {
         let at = c[from..].find(&decl)? + from;
         let after = &c[at + decl.len()..];
-        // '=' 之后到 '{' 之间必须只有空白（排除注释/代码中的同名引用）
-        let eq = after.find('=')?;
-        let after_eq = &after[eq + 1..];
-        let brace_rel = after_eq.find('{')?;
-        if after_eq[..brace_rel].trim().is_empty() {
-            let body_start = at + decl.len() + eq + 1 + brace_rel + 1;
-            let body_end = c[body_start..].find("};")? + body_start;
-            return Some(&c[body_start..body_end]);
+        let ws_to_eq = after.len() - after.trim_start().len();
+        let after_ws = &after[ws_to_eq..];
+        if let Some(rest) = after_ws.strip_prefix('=') {
+            let brace_rel = rest.find('{')?;
+            if rest[..brace_rel].trim().is_empty() {
+                let body_start = at + decl.len() + ws_to_eq + 1 + brace_rel + 1;
+                let body_end = c[body_start..].find("};")? + body_start;
+                return Some(&c[body_start..body_end]);
+            }
         }
         from = at + decl.len();
     }
