@@ -18,7 +18,7 @@ cargo run -p dendro-parse --bin regen -- sqlite
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | P0 SQLite 全链路 | ✅ 完成（2026-11-26） | parse.y@3.50.4 + tokenize.c 直译；验收全绿 |
-| P1 PG | ⬜ 未开始 | gram.y（上游即 bison，走 bison 表提取）+ scan.l 直译；回归语料核心 10 文件 |
+| P1 PG | 🚧 奠基已提交 | grammar/pg/ 三件套入库；bison 3.8.2 直通 gram.y 验证：519 终端 / 3285 规则 / 6223 状态 / 0 冲突，yytname/yydefact/yydefgoto/yypact/yypgoto/yytable/yycheck/yyr1/yyr2 全套可提取 |
 | P2 MySQL | ⬜ 未开始 | sql_yacc.yy 走 bison 提取；按可解析语句覆盖率列已支持/未支持清单 |
 
 ## P0（SQLite 3.50.4）——已完成
@@ -76,15 +76,21 @@ EXPLAIN。
 
 ## P1 入口（续作指引）
 
-1. `grammar/pg/` 下载 gram.y、scan.l、kwlist.h（REL_16_STABLE，版本钉死）；
-2. regen 增加 `pg` 子流程：bison 转换（gram.y 本就是 Bison 语法，无需 Lemon 转换）
-   → 从 `gram.tab.c` 提取 yytranslate/yytname/yydefact/yydefgoto/yypact/yypgoto/
-   yytable/yycheck + `#define` 常量（提取器已有原型，见 regen.rs 历史版本）；
-   运行时另写 bison 语义查表（yy_find 风格，与 lemon 引擎并存为两个后端）；
-3. scan.l → Rust 词法器（最大风险点：token 流差分必须建——与 psql/libpg_query 对齐）；
-4. PG 回归语料：src/test/regress/sql/ 核心 10 文件（select/joins/union/subselect/
+1. ✅ 已完成：grammar/pg/ 三件套入库（gram.y/scan.l/kwlist.h @ REL_16_STABLE）；
+   bison 3.8.2 直通验证（519 终端 / 3285 规则 / 6223 状态 / 0 冲突）。
+2. regen 增加 `pg` 子流程：bison 直接跑 gram.y → 从 gram.tab.c 提取
+   yytname/yydefact/yydefgoto/yypact/yypgoto/yytable/yycheck/yyr1/yyr2 +
+   `#define YYNTOKENS/YYNRULES/YYNSTATES/YYERROR_ACTION/YYACCEPT_ACTION/
+   YYUNDEFTOK/YYMAXUTOK` 等常量（提取器原型见 regen.rs 的 sqlite 流程，同一
+   find_array_body 可复用；注意 PG 表用 yytype_int16/int，含 yytranslate 需跳过）；
+3. 运行时：bison 语义查表后端（yypact/yydefact + yycheck 分发，约 150 行，与
+   lemon 引擎并存为两个后端，sltt 的 fallback/wildcard 仅 SQLite 有）；
+4. scan.l → Rust 词法器（最大风险点：token 流差分必须建——与 psql/libpg_query
+   对齐；kwlist.h 关键字 + lex 测试语料）；
+5. PG 回归语料：src/test/regress/sql/ 核心 10 文件（select/joins/union/subselect/
    aggregates/with/insert/update/delete/…）作为验收语料；窗口 frame EXCLUDE golden；
-5. AST 从 parsenodes.h 机械生成（NodeTag → enum，字段平移），动作按 gram.y 规则号直译。
+6. pgAST 从 parsenodes.h 机械生成（NodeTag → enum，字段平移），动作按 gram.y
+   规则号直译（makeNode→结构体构造、List→Vec、pstrdup→String）。
 
 ## P2 入口
 
