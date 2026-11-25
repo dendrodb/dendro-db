@@ -42,6 +42,9 @@ pub struct Span {
 }
 
 impl Span {
+    /// 未知区间的哨兵（仅用于上游动作也未取区间的字段）。
+    pub const START: Span = Span { start: Pos::START, end: Pos::START };
+
     pub fn new(start: Pos, end: Pos) -> Span {
         Span { start, end }
     }
