@@ -8,48 +8,87 @@
 ## 再生成命令（regen）
 
 ```bash
-# SQLite（需 bison 3.8.2；产出 src/dialect/slt/{tables_gen.rs,rules_gen.rs}）
+# SQLite（需 cc；用 grammar/sqlite/lemon.c 编译上游 lemon 本体跑表）
 cargo run -p dendro-parse --bin regen -- sqlite
+# 中间产物在 /tmp/dendro-parse-regen/sqlite/；入库的只有最终 Rust 数据表。
 ```
-
-中间产物（Bison 语法转换文件、bison 生成的 C）写入 `/tmp/dendro-parse-regen/`，
-不入库；只有最终 Rust 数据表入库。
 
 ## 阶段状态
 
 | 阶段 | 状态 | 说明 |
 |---|---|---|
-| P0 SQLite 全链路 | 🚧 进行中 | 试点方言：parse.y + tokenize.c 直译 |
-| P1 PG | ⬜ 未开始 | gram.y + scan.l 直译（最大风险点：scan.l 语义移植）；回归语料核心 10 文件 |
-| P2 MySQL | ⬜ 未开始 | sql_yacc.yy 直译；按可解析语句覆盖率列已支持/未支持清单，不许假装完成 |
+| P0 SQLite 全链路 | ✅ 完成（2026-11-26） | parse.y@3.50.4 + tokenize.c 直译；验收全绿 |
+| P1 PG | ⬜ 未开始 | gram.y（上游即 bison，走 bison 表提取）+ scan.l 直译；回归语料核心 10 文件 |
+| P2 MySQL | ⬜ 未开始 | sql_yacc.yy 走 bison 提取；按可解析语句覆盖率列已支持/未支持清单 |
 
-## P0（SQLite 3.50.4）细分
+## P0（SQLite 3.50.4）——已完成
 
 | 步骤 | 状态 | 说明 |
 |---|---|---|
-| 上游语料入库（parse.y/tokenize.c/mkkeywordhash.c @ version-3.50.4） | ✅ | grammar/sqlite/ |
-| regen：Lemon→Bison 转换 + bison 表提取为 Rust 数据 | 🚧 | 含 %ifdef/%ifndef/%if 求值、%token_class 展开、%fallback/%wildcard 元数据 |
-| 词法器移植（tokenize.c → Rust） | ⬜ | 含 WINDOW/OVER/FILTER 上下文分析、QNUMBER（数字分隔符 `_`） |
-| LALR 运行时栈机器（bison 表驱动） | ⬜ | 移植 bison 运行时查表语义 + lemon %fallback/%wildcard/EOF 注入 |
-| sltAST（镜像 sqlite3 Expr/Select 链）+ 动作直译 | ⬜ | 未翻译动作的产生式 → Unsupported（带产生式名） |
-| 验收测试 | ⬜ | slt 语料（274 条）100% 解析；7 缺口形态 golden；round-trip 不动点；错误位置；oracle 烟雾 |
+| 上游语料入库 | ✅ | parse.y / tokenize.c / mkkeywordhash.c / lemon.c / lempar.c @ version-3.50.4 |
+| regen：上游 lemon 本体产表 + 机械提取 | ✅ | 表与 parse.c 逐值同构（见 DEVIATIONS D-1 的 bison→lemon 转向记录） |
+| 词法器移植（tokenize.c） | ✅ | 含 WINDOW/OVER/FILTER 上下文分析、QNUMBER（`_` 分隔符）、EOF 注入协议；12 项单测 |
+| LALR 运行时（lempar.c 移植） | ✅ | 查表/SHIFTREDUCE/fallback/wildcard/错误位置逐行对齐；步数护栏 |
+| sltAST + 动作直译 | ✅ | 409 规则：支持面直译；vtab 族显式 Unsupported；`{NEVER-REDUCE}`/单元规则消除语义对齐 |
+| 验收测试 | ✅ | 见下「验收基线」 |
 
-### 机制修订记录（2026-11-26）
+### 验收基线（2026-11-26，全绿）
 
-- 否决中间通用语法树态（剥动作→产生式树→事后 lowering）；改走 goyacc 式直译：
-  上游动作逐条翻译为 Rust 动作，AST 类型镜像上游节点模型（SQLite Expr/Select 链、
-  PG parsenodes.h、MySQL PT_*）。验收标准不变，golden 比对对象升级为强类型 AST
-  调试渲染。
-- LALR 表来源：bison 3.8.2（现成生成器产出纯数据，符合 ADR"表是数据、语法改动只重生成表"）。
-  冲突语义即 bison 语义（移进优先），冲突数与 bison 报告天然一致，记入本文件。
+- **slt 语料**：`tests/slt/dendro/*.slt` 全部 274 条 statement 与 python sqlite3(3.46.1)
+  oracle 分类基线**零错位**——231 条 SQLite 语法全部解析成功，43 条 dendro 扩展语法
+  （BRANCH/USE/CHECKPOINT/MERGE/GRANT/REVOKE/DECLARE/CLOSE/CREATE OR REPLACE VIEW/
+  FOR SYSTEM_TIME）全部响亮拒绝（带位置）。
+- **缺口形态 golden**（tests/gaps_golden.rs + tests/corpus/gaps/*.txt）：
+  GLOB ✓、PRAGMA table_info(t) ✓、PRAGMA journal_mode=WAL ✓、INDEXED BY ✓、
+  NOT INDEXED ✓、窗口 frame EXCLUDE ✓、upsert（target+where+do-update+where）✓、
+  RETURNING ✓。**7 个 sqlparser 缺口中 SQLite 侧全部覆盖**；
+  SHOW VARIABLES LIKE 与 SET @a:=1 属 MySQL 语法，随 P2 验收。
+- **round-trip 不动点**：30 个代表性形状（SELECT/DML/表达式族）AST→文本→再解析
+  紧凑渲染同构（tests/roundtrip.rs）。
+- **错误位置**：SELEC 1（near "SELEC"）、跨行偏移、非法 token（!）、incomplete input、
+  Unsupported 带产生式名（tests/error_spans.rs）。
+- 测试合计 21 个用例 0 失败，编译零警告。
 
-## 已支持 / 未支持清单（P0 SQLite，随动作翻译推进更新）
+### 已支持面（P0）
 
-- 待动作翻译完成后按产生式族登记。
+SELECT 族（复合/CTE/joins/子查询/窗口含 EXCLUDE/FILTER/DISTINCT/VALUES/ORDER/LIMIT）；
+表达式全集（算术/比较/逻辑/LIKE 家族/BETWEEN/IN/CASE/CAST/COLLATE/EXISTS/RAISE/
+变量/blob/qnumber/CTIME/向量/函数含 DISTINCT+FILTER+OVER）；INSERT（含 upsert 全形/
+RETURNING）；UPDATE/DELETE（含 orconf/INDEXED BY/FROM/RETURNING）；CREATE TABLE（列
+约束族/生成列/表约束/WITHOUT ROWID/STRICT/AS SELECT）；CREATE INDEX/VIEW/TRIGGER；
+DROP 族；PRAGMA；事务/SAVEPOINT；ATTACH/DETACH/VACUUM/ANALYZE/REINDEX；ALTER 族；
+EXPLAIN。
 
-## 续作入口
+### 未支持清单（P0，显式 Unsupported）
 
-1. `cargo run -p dendro-parse --bin regen -- sqlite` 重生成表；
-2. 按上表推进未完成步骤；提交纪律：中文 conventional commits、原子提交；
-3. P1 入口：下载 gram.y / scan.l / kwlist.h（REL_16_STABLE）到 grammar/pg/，
-   复用 regen 工具链（Bison 语法直接可用，无需 Lemon 转换；词法器走 scan.l 翻译）。
+- 虚拟表族：`create_vtab ::= …`、`vtabarg*`、`anylist`（13 条规则）——
+  `CREATE VIRTUAL TABLE … USING …` 返回 Unsupported（带产生式名）。
+- 注意：SQLITE_ENABLE_ORDERED_SET_AGGREGATES（WITHIN GROUP）按默认 build 未编译进语法。
+
+## 机制修订记录
+
+- 2026-11-26 初版：剥 C 动作出通用产生式树、事后 lowering（已否决）。
+- 2026-11-26 修订：goyacc 式直译（表数据 + 栈机器 + 动作分派 + 上游节点镜像 AST）。
+- 2026-11-26 表源定案：SQLite 的 LALR 表**由上游 lemon 本体生成**（bison 的 LALR
+  合并与 r/r 裁决与 lemon 不同，微型歧义语法 16 状态/3 冲突 vs 10 状态/0 冲突，
+  且 BETWEEN/AND 家族会裁出与 SQLite 语义相反的树）；PG/MySQL 上游本就用 bison，
+  走 bison 表提取。详见 DEVIATIONS D-1。
+
+## P1 入口（续作指引）
+
+1. `grammar/pg/` 下载 gram.y、scan.l、kwlist.h（REL_16_STABLE，版本钉死）；
+2. regen 增加 `pg` 子流程：bison 转换（gram.y 本就是 Bison 语法，无需 Lemon 转换）
+   → 从 `gram.tab.c` 提取 yytranslate/yytname/yydefact/yydefgoto/yypact/yypgoto/
+   yytable/yycheck + `#define` 常量（提取器已有原型，见 regen.rs 历史版本）；
+   运行时另写 bison 语义查表（yy_find 风格，与 lemon 引擎并存为两个后端）；
+3. scan.l → Rust 词法器（最大风险点：token 流差分必须建——与 psql/libpg_query 对齐）；
+4. PG 回归语料：src/test/regress/sql/ 核心 10 文件（select/joins/union/subselect/
+   aggregates/with/insert/update/delete/…）作为验收语料；窗口 frame EXCLUDE golden；
+5. AST 从 parsenodes.h 机械生成（NodeTag → enum，字段平移），动作按 gram.y 规则号直译。
+
+## P2 入口
+
+- grammar/mysql/ 下载 sql_yacc.yy（8.0）、sql_lex.h（关键字）；
+- bison 提取（sql_yacc.yy 即 bison 语法）；词法器移植 sql_lex.cc；
+- MySQL 侧缺口形态 golden：SHOW VARIABLES LIKE、SET @a:=1、CAST … CHARACTER SET；
+- 语料：官方文档示例语句清单 + 逐构造覆盖率账本（本文件更新），不许假装完成。
