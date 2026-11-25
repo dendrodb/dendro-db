@@ -193,3 +193,40 @@ pub trait MetaProvider: Send + Sync {
 - Money 不进 SqlType；enum 也不承载字典语义（字典是 BO 层概念，Odoo Selection 的 selection_add/ondelete
   演进面在 solum/textrix）。
 - dendro-sql 不依赖 dendro-core（R1 验收持续以 `cargo tree` CI 门禁保证，待补）。
+
+## 8. ADR：grammar 自有化与 dendro-parse（2026-11-26 定案）
+
+**决策**：dendro-sql 承诺三家方言（PG/MySQL/SQLite）**完整解析**；透传不是产品形态。一切
+SQL 过 IR，后端是带能力声明的 target，无等价实现 → 编译错误（MLIR/Calcite 模式）。基于
+`.y/.yy` 规范语法文件**自生成 parser**（剥语义动作，产出通用语法树），参考上游实际代码与
+测试语料验证正确性。
+
+**分层 dialect**：`dialect.{pg,my,slt}AST`（方言原始形态）→ [nanopass lowering，每 pass
+消化一种糖] → `dialect.sqlstd`（标准 SQL 核心）→ [中端 nanopasses：现有重写链/validate/
+policy] → `dialect.rel`（现有 Plan/Statement IR）→ `dialect.*emit`（能力表 gating，
+Unrepresentable 显式报错）。
+
+**关键技术事实**：`.y/.yy` 不自包含——语义动作与词法器必须另行处理。生成器只吃产生式
+（剥 C 动作），产出通用语法树（产生式编号+span+子节点）；**词法器移植是最大风险点**
+（PG `scan.l` 语义最密），oracle 差分是唯一系统化检测手段。
+
+**每方言路线**（不对称，分别决策）：
+- SQLite：`parse.y`（Lemon，最小最干净）+ `tokenize.c` 移植；amalgamation 作 dev-only
+  parse oracle。**P0 试点**。
+- PG：`gram.y` + `scan.l` 移植；libpg_query 作 **test-only oracle**（token 流差分 +
+  判定差分），不上产品依赖。
+- MySQL：`sql_yacc.yy`——动作耦合服务器内部最深，预算最重；过渡期 sqlparser 按
+  逐构造切换表顶 MySQL 面。
+
+**否决记录**：pg_query importer 路线（上轮提案）否决——我们做生成器而非 importer；
+vendor sqlparser 否决——语法自有化由 dendro-parse 承担，sqlparser 保留为过渡前端
+（feature-gate），最终退役。
+
+**错误码二分**：`前端不认识`（解析器缺口 → 缺口清单，是我们的 bug）≠ `后端无等价实现`
+（解析成功、EmitTarget supports()=false → `Unrepresentable` 能力错误）。分开计数、分开
+遥测；parse coverage % 按方言进 CI（G0 harness 扩统计维度）。
+
+**实施**：`crates/dendro-parse`（workspace crate，dendro-sql 依赖它；它不依赖
+dendro-sql——依赖箭头与 sqlparser 同向）。版本钉死：PG 16/17、MySQL 8.0/8.4、
+SQLite 3.4x；升级 = 独立原子提交 + oracle 差分全绿。P0=SQLite 全链路试点 →
+P1=PG → P2=MySQL，串行（共享生成器基建）。

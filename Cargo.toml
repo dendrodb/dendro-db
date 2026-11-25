@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/dendro-parse",
     "crates/dendro-sql",
     "crates/dendro-core",
     "crates/dendro-sqlite",

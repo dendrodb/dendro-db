@@ -1,0 +1,13 @@
+[package]
+name = "dendro-parse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dendro grammar-owned SQL parsers: generated from upstream .y/.yy grammars (pg|mysql|sqlite), generic parse tree + dialect ASTs (no IO, no engine)"
+publish = false
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
