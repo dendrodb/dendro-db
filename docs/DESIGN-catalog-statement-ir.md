@@ -198,17 +198,22 @@ pub trait MetaProvider: Send + Sync {
 
 **决策**：dendro-sql 承诺三家方言（PG/MySQL/SQLite）**完整解析**；透传不是产品形态。一切
 SQL 过 IR，后端是带能力声明的 target，无等价实现 → 编译错误（MLIR/Calcite 模式）。基于
-`.y/.yy` 规范语法文件**自生成 parser**（剥语义动作，产出通用语法树），参考上游实际代码与
-测试语料验证正确性。
+`.y/.yy` 规范语法文件**自生成 parser**——**goyacc/pg_query.rs 式一步到位 .rs 化**（2026-11-26
+修订，覆盖初版"剥动作出通用树"方案）：`.y` 语义动作直接翻译为 Rust 动作（构造镜像上游
+节点模型的 Rust AST——PG `parsenodes.h` / SQLite `Expr` / MySQL `PT_*`），LALR 表用现成
+生成器产出为数据（表是纯数据，语法改动只重生成表）；`.l`/`tokenize.c` 直接翻译为 Rust
+词法器。CockroachDB 对 PG `gram.y` 的 goyacc 先例证明可行。参考上游实际代码与测试语料
+验证正确性。
 
 **分层 dialect**：`dialect.{pg,my,slt}AST`（方言原始形态）→ [nanopass lowering，每 pass
 消化一种糖] → `dialect.sqlstd`（标准 SQL 核心）→ [中端 nanopasses：现有重写链/validate/
 policy] → `dialect.rel`（现有 Plan/Statement IR）→ `dialect.*emit`（能力表 gating，
 Unrepresentable 显式报错）。
 
-**关键技术事实**：`.y/.yy` 不自包含——语义动作与词法器必须另行处理。生成器只吃产生式
-（剥 C 动作），产出通用语法树（产生式编号+span+子节点）；**词法器移植是最大风险点**
-（PG `scan.l` 语义最密），oracle 差分是唯一系统化检测手段。
+**关键技术事实**：`.y/.yy` 不自包含——语义动作与词法器必须**整体翻译**（动作 → Rust
+AST 构造；不可直译子集改为构造自有节点并记 DEVIATIONS.md，如 MySQL 服务器耦合面）。
+**词法器移植是最大风险点**（PG `scan.l` 语义最密），oracle 差分是唯一系统化检测手段。
+已否决：中间通用语法树态（多一层 lowering、动作语义信息丢失，违背一步到位原则）。
 
 **每方言路线**（不对称，分别决策）：
 - SQLite：`parse.y`（Lemon，最小最干净）+ `tokenize.c` 移植；amalgamation 作 dev-only
