@@ -1,0 +1,47 @@
+pg	ro	-	allow	ro	orders:1	SELECT id FROM orders WHERE total > 10
+pg	ro	-	allow	ro	a:1,b:1	SELECT id FROM a UNION SELECT id FROM b
+pg	ro	-	allow	ro	t:1	EXPLAIN SELECT * FROM t
+pg	ro	-	allow	ro	t:1	EXPLAIN ANALYZE SELECT * FROM t
+pg	ro	-	allow	ro		COPY t TO '/tmp/x.csv' (FORMAT csv)
+pg	ro	-	allow	ro		FETCH 10 FROM c
+mysql	ro	-	allow	ro		SHOW TABLES
+mysql	ro	-	allow	ro		SHOW VARIABLES
+mysql	ro	-	allow	ro		EXPLAIN t
+sqlite	session	-	allow	rw		PRAGMA journal_mode
+pg	write	-	deny	rw	t:2	INSERT INTO t VALUES (1)
+pg	write	-	deny	rw	s:1,t:2	INSERT INTO t SELECT * FROM s
+pg	write	-	deny	rw	t:4	UPDATE t SET v = 2
+pg	write	-	deny	rw	t:8	DELETE FROM t WHERE id = 1
+pg	write	-	deny	rw	t:8	TRUNCATE TABLE t
+pg	write	-	deny	rw		MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 1
+pg	write	-	deny	rw		COPY t FROM '/tmp/x.csv'
+pg	write	-	deny	rw		CALL do_stuff()
+pg	write	-	deny	rw	w:1	WITH w AS (INSERT INTO t SELECT id FROM s RETURNING id) SELECT * FROM w
+pg	write	-	deny	rw	t:1	SELECT * FROM t WHERE EXISTS (WITH w AS (DELETE FROM s RETURNING 1) SELECT 1 FROM w)
+pg	write	-	deny	rw	t:1	SELECT * INTO t2 FROM t
+pg	write	-	deny	rw	t:1	SELECT * INTO TEMP TABLE t2 FROM t
+pg	schema	-	deny	rw		CREATE TABLE t (id INT)
+pg	schema+s	-	deny	rw		CREATE TEMP TABLE scratch (id INT)
+pg	schema	-	deny	rw		CREATE INDEX i ON t (v)
+pg	schema	-	deny	rw		DROP TABLE t
+mysql	schema+s	-	deny	rw		DROP TEMPORARY TABLE scratch
+pg	schema	-	deny	rw		ALTER TABLE t ADD COLUMN x INT
+pg	schema	-	deny	rw		GRANT SELECT ON t TO role1
+pg	txn	-	allow	rw		BEGIN
+pg	txn	-	allow	rw		COMMIT
+pg	txn	-	allow	rw		ROLLBACK
+pg	txn	-	allow	rw		SAVEPOINT sp1
+pg	txn	-	allow	rw		RELEASE SAVEPOINT sp1
+pg	session	-	allow	rw		SET statement_timeout = '5s'
+pg	session	-	allow	rw		DISCARD ALL
+mysql	session	-	allow	rw		USE other_db
+pg	utility	-	deny	rw		VACUUM t
+pg	utility	-	deny	rw		ANALYZE t
+pg	utility	-	deny	rw		LISTEN ch
+pg	utility	-	deny	rw		PREPARE p AS SELECT 1
+mysql	utility	-	deny	rw		KILL 42
+pg	ro+l	l	deny	rw	t:1	SELECT * FROM t FOR UPDATE
+pg	ro+l	l	deny	rw	t:1	SELECT * FROM t FOR SHARE
+pg	ro,schema	-	deny	rw		SELECT 1; DROP TABLE t
+pg	txn,ro,txn	-	allow	rw		BEGIN; SELECT 1; COMMIT
+pg	session,ro	-	allow	rw		SET statement_timeout = '5s'; SELECT 1

@@ -18,6 +18,9 @@ through host callbacks.
 | `optimize` | expression folding, conjunct split/classification, eq-copy / IN-list / filter-order rewrites | `dendro-core/src/sql/optimize.rs` (pure subset moved) |
 | `privs` | pure table-reference walk (`required_privs`) | `dendro-core/src/sql/privs.rs` (extracted) |
 | `policy` | mandatory row-predicate injection (REQ R4) | new |
+| `access` | statement class (read-only / write / schema / txn / session / utility), connection access-mode gate (25006), replica-routing predicate; fail-closed, writable-CTE and nested-DML aware; `session_local` facts + `GatePolicy` knobs (temp-DDL: PG rejects, MySQL replica allows) | new (gateway mode) |
+| `catalog` | Catalog IR (G1): `SqlType` (escape hatch `Other`, lossy-mapping aware), `ColumnDef`, value types (`ValueType` closed constraint algebra → `SlotRef` bindings → expanded CHECKs), `TableDef` with `Scope` + ext-field strategies, `MetaProvider` trait (epoch snapshots, `Result<Option<_>>` tri-state, batch) + `InMemoryCatalog` | new (REQ gateway mode) |
+| `stmtir` | Statement IR (G1.5-lite): write/DDL facts in IR — write targets with scope-evidence triad (syntax `TEMPORARY`/`pg_temp.` → session registry → catalog), `Effects` (reads/writes/creates-temp/schema-mutation/locking/returns-rows), `Selection` (as_plan/apply_plan reversible WHERE lift), IR gate `check_ir_access` (25006) + `is_ir_read_only` routing; parity-tested against the AST gate on the G0 corpus (`tests/ir_gate_parity.rs`) | new (REQ gateway mode) |
 | `scan` | pure scan/window/aggregate AST helpers | `dendro-core/src/sql/scan/*` (extracted) |
 | `agg` | structural `AggCall` used by the plan IR | `dendro-core/src/sql/agg.rs` (extracted) |
 | `text_util` | deterministic plan-text escaping | `dendro-core/src/ir/text.rs` (extracted helpers) |
@@ -49,6 +52,13 @@ let stmts = parse_batch("SELECT id FROM orders WHERE total > 10", SqlDialect::Pg
 let mut q = ...;                         // Statement::Query
 inject_statement(&mut q, &RowPolicy::eq("tenant_id", "acme"))?;
 for (table, bits) in required_privs(&q) { /* audit / ACL */ }
+
+// Gateway mode: connection access-mode gate + replica routing.
+use dendro_sql::access::{check_access, check_access_policy, is_read_only, AccessMode, GatePolicy};
+check_access(&stmts, AccessMode::ReadOnly)?;   // 25006 on any write (writable-CTE aware)
+// MySQL read-replica semantics: allow CREATE TEMPORARY TABLE on a read-only conn.
+check_access_policy(&stmts, AccessMode::ReadOnly, &GatePolicy { allow_session_local: true })?;
+if is_read_only(&stmts) { /* route to replica pool */ }
 ```
 
 The injected predicate is applied **before** the rewrite chains, so it is

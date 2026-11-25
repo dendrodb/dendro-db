@@ -1,0 +1,65 @@
+# G0 差分语料：语句分类/权限/只读裁决的基准锚点。
+# 格式：<dialect>\t<sql>（tab 分隔；# 开头为注释；单行可含多语句批）。
+# 纪律：IR 门/validate/发射等任何新阶段落地前，本语料的基线必须零差异（shadow）。
+# 再生成：UPDATE_GOLDEN=1 cargo test -p dendro-sql --test classification_corpus
+
+# ---- 读（ReadOnly 面） ----
+pg	SELECT id FROM orders WHERE total > 10
+pg	SELECT id FROM a UNION SELECT id FROM b
+pg	EXPLAIN SELECT * FROM t
+pg	EXPLAIN ANALYZE SELECT * FROM t
+pg	COPY t TO '/tmp/x.csv' (FORMAT csv)
+pg	FETCH 10 FROM c
+mysql	SHOW TABLES
+mysql	SHOW VARIABLES
+mysql	EXPLAIN t
+sqlite	PRAGMA journal_mode
+
+# ---- 写（Write 面，含陷阱形态） ----
+pg	INSERT INTO t VALUES (1)
+pg	INSERT INTO t SELECT * FROM s
+pg	UPDATE t SET v = 2
+pg	DELETE FROM t WHERE id = 1
+pg	TRUNCATE TABLE t
+pg	MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 1
+pg	COPY t FROM '/tmp/x.csv'
+pg	CALL do_stuff()
+pg	WITH w AS (INSERT INTO t SELECT id FROM s RETURNING id) SELECT * FROM w
+pg	SELECT * FROM t WHERE EXISTS (WITH w AS (DELETE FROM s RETURNING 1) SELECT 1 FROM w)
+pg	SELECT * INTO t2 FROM t
+pg	SELECT * INTO TEMP TABLE t2 FROM t
+
+# ---- 模式写（Schema 面；temp 形态带 session_local 事实） ----
+pg	CREATE TABLE t (id INT)
+pg	CREATE TEMP TABLE scratch (id INT)
+pg	CREATE INDEX i ON t (v)
+pg	DROP TABLE t
+mysql	DROP TEMPORARY TABLE scratch
+pg	ALTER TABLE t ADD COLUMN x INT
+pg	GRANT SELECT ON t TO role1
+
+# ---- 事务/会话控制（门放行，不作读批路由） ----
+pg	BEGIN
+pg	COMMIT
+pg	ROLLBACK
+pg	SAVEPOINT sp1
+pg	RELEASE SAVEPOINT sp1
+pg	SET statement_timeout = '5s'
+pg	DISCARD ALL
+mysql	USE other_db
+
+# ---- 管理/物理/未识别（fail-closed） ----
+pg	VACUUM t
+pg	ANALYZE t
+pg	LISTEN ch
+pg	PREPARE p AS SELECT 1
+mysql	KILL 42
+
+# ---- 锁读（ReadOnly 类 + locking 事实） ----
+pg	SELECT * FROM t FOR UPDATE
+pg	SELECT * FROM t FOR SHARE
+
+# ---- 批语义（整批同门） ----
+pg	SELECT 1; DROP TABLE t
+pg	BEGIN; SELECT 1; COMMIT
+pg	SET statement_timeout = '5s'; SELECT 1
