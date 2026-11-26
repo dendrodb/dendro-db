@@ -3,12 +3,12 @@
 // Source of truth: `crates/dendro-ir/ops/*.td`.  Regenerate after every
 // definition change; `regen-ops --check` (run by the test suite) fails on drift.
 //
-// source_hash: 0x714e95ed
-//   ops/std.td: 0x13644c76
+// source_hash: 0xea4473e8
+//   ops/std.td: 0xc8cec3d5
 
 use crate::ops::{Constraint, OpInfo, Port, Portability, Trait};
 
-pub const SOURCE_HASH: u32 = 0x714e95ed;
+pub const SOURCE_HASH: u32 = 0xea4473e8;
 
 // Layout is owned by the generator so `--check` can compare bytes exactly.
 #[rustfmt::skip]
@@ -26,6 +26,33 @@ pub static OPS: &[OpInfo] = &[
         assembly_format: "$input attr-dict `:` type($result)",
     },
     OpInfo {
+        name: "std.between",
+        operands: &[
+            Port { name: "expr", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+            Port { name: "low", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+            Port { name: "high", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::Bool, variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$expr `,` $low `,` $high attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "std.binary",
+        operands: &[
+            Port { name: "lhs", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+            Port { name: "rhs", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$lhs `,` $rhs attr-dict `:` type($result)",
+    },
+    OpInfo {
         name: "std.br",
         operands: &[
             Port { name: "operands", constraint: Constraint::Any, variadic: true, optional: false },
@@ -34,6 +61,40 @@ pub static OPS: &[OpInfo] = &[
         traits: &[Trait::Terminator],
         portability: Portability::Internal,
         assembly_format: "$operands attr-dict",
+    },
+    OpInfo {
+        name: "std.case",
+        operands: &[
+            Port { name: "operands", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$operands attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "std.cast",
+        operands: &[
+            Port { name: "expr", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$expr attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "std.column",
+        operands: &[],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "attr-dict `:` type($result)",
     },
     OpInfo {
         name: "std.cond_br",
@@ -105,6 +166,43 @@ pub static OPS: &[OpInfo] = &[
         assembly_format: "$input `,` $pred attr-dict `:` type($result)",
     },
     OpInfo {
+        name: "std.function",
+        operands: &[
+            Port { name: "args", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$args attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "std.in_list",
+        operands: &[
+            Port { name: "expr", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+            Port { name: "list", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::Bool, variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$expr `,` $list attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "std.is_null",
+        operands: &[
+            Port { name: "expr", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::Bool, variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$expr attr-dict `:` type($result)",
+    },
+    OpInfo {
         name: "std.iterative_scan",
         operands: &[
             Port { name: "base", constraint: Constraint::Plan, variadic: false, optional: false },
@@ -132,6 +230,19 @@ pub static OPS: &[OpInfo] = &[
         assembly_format: "$left `,` $right `,` $on attr-dict `:` type($result)",
     },
     OpInfo {
+        name: "std.like",
+        operands: &[
+            Port { name: "expr", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+            Port { name: "pattern", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::Bool, variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$expr `,` $pattern attr-dict `:` type($result)",
+    },
+    OpInfo {
         name: "std.limit",
         operands: &[
             Port { name: "input", constraint: Constraint::Plan, variadic: false, optional: false },
@@ -144,16 +255,39 @@ pub static OPS: &[OpInfo] = &[
         assembly_format: "$input attr-dict `:` type($result)",
     },
     OpInfo {
+        name: "std.literal",
+        operands: &[],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "std.nested",
+        operands: &[
+            Port { name: "expr", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$expr attr-dict `:` type($result)",
+    },
+    OpInfo {
         name: "std.project",
         operands: &[
             Port { name: "input", constraint: Constraint::Plan, variadic: false, optional: false },
+            Port { name: "exprs", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
         ],
         results: &[
             Port { name: "result", constraint: Constraint::Plan, variadic: false, optional: false },
         ],
         traits: &[Trait::Pure],
         portability: Portability::Standard,
-        assembly_format: "$input attr-dict `:` type($result)",
+        assembly_format: "$input `,` $exprs attr-dict `:` type($result)",
     },
     OpInfo {
         name: "std.return",
@@ -182,7 +316,7 @@ pub static OPS: &[OpInfo] = &[
         operands: &[
             Port { name: "input", constraint: Constraint::Plan, variadic: false, optional: false },
             Port { name: "sub", constraint: Constraint::Plan, variadic: false, optional: false },
-            Port { name: "key", constraint: Constraint::Expr, variadic: false, optional: false },
+            Port { name: "key", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
         ],
         results: &[
             Port { name: "result", constraint: Constraint::Plan, variadic: false, optional: false },
@@ -208,13 +342,14 @@ pub static OPS: &[OpInfo] = &[
         name: "std.sort",
         operands: &[
             Port { name: "input", constraint: Constraint::Plan, variadic: false, optional: false },
+            Port { name: "keys", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
         ],
         results: &[
             Port { name: "result", constraint: Constraint::Plan, variadic: false, optional: false },
         ],
         traits: &[Trait::Pure],
         portability: Portability::Standard,
-        assembly_format: "$input attr-dict `:` type($result)",
+        assembly_format: "$input `,` $keys attr-dict `:` type($result)",
     },
     OpInfo {
         name: "std.subquery_scan",
@@ -227,6 +362,18 @@ pub static OPS: &[OpInfo] = &[
         traits: &[Trait::Pure],
         portability: Portability::Portable,
         assembly_format: "$plan attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "std.unary",
+        operands: &[
+            Port { name: "expr", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Standard,
+        assembly_format: "$expr attr-dict `:` type($result)",
     },
     OpInfo {
         name: "std.unreachable",

@@ -4,36 +4,43 @@
 use std::collections::BTreeMap;
 
 use dendro_ir::ops::{lookup_op, ops, Constraint};
-use dendro_ir::{verify, Module, OpInfo, Type};
+use dendro_ir::{verify, Module, OpInfo, Portability, Type};
 
 fn plan() -> Type {
     Type::Other("plan".to_string())
 }
 
-/// P1b (`dendro-sql/src/ssa_bridge.rs`) op names and fixed arity.
+/// P1b/P1c-2 (`dendro-sql/src/ssa_bridge.rs`) op names and arity.
+///
+/// `usize::MAX` marks a variadic port: project expressions and sort keys are
+/// SSA operands after the input since P1c-2, so only their minimum is fixed.
 #[test]
 fn registry_covers_p1b_ops_with_expected_arity() {
-    let expected: [(&str, usize, usize); 16] = [
-        ("std.values", 0, 1),
-        ("std.filter", 2, 1),
-        ("std.join", 3, 1),
-        ("std.semi_join", 3, 1),
-        ("std.aggregate", 1, 1),
-        ("std.distinct", 1, 1),
-        ("std.window", 1, 1),
-        ("std.cte", 2, 1),
-        ("std.subquery_scan", 1, 1),
-        ("std.iterative_scan", 2, 1),
-        ("std.project", 1, 1),
-        ("std.sort", 1, 1),
-        ("std.limit", 1, 1),
-        ("std.setop", 2, 1),
-        ("std.expr", 0, 1),
-        ("std.return", 1, 0),
+    let expected: [(&str, usize, usize, usize); 16] = [
+        ("std.values", 0, 0, 1),
+        ("std.filter", 2, 2, 1),
+        ("std.join", 3, 3, 1),
+        ("std.semi_join", 3, 3, 1),
+        ("std.aggregate", 1, 1, 1),
+        ("std.distinct", 1, 1, 1),
+        ("std.window", 1, 1, 1),
+        ("std.cte", 2, 2, 1),
+        ("std.subquery_scan", 1, 1, 1),
+        ("std.iterative_scan", 2, 2, 1),
+        ("std.project", 1, usize::MAX, 1),
+        ("std.sort", 1, usize::MAX, 1),
+        ("std.limit", 1, 1, 1),
+        ("std.setop", 2, 2, 1),
+        ("std.expr", 0, 0, 1),
+        ("std.return", 1, 1, 0),
     ];
-    for (name, operands, results) in expected {
+    for (name, min_operands, max_operands, results) in expected {
         let info = lookup_op(name).unwrap_or_else(|| panic!("`{name}` is not registered"));
-        assert_eq!(OpInfo::arity(info.operands), (operands, operands), "{name}");
+        assert_eq!(
+            OpInfo::arity(info.operands),
+            (min_operands, max_operands),
+            "{name}"
+        );
         assert_eq!(OpInfo::arity(info.results), (results, results), "{name}");
     }
     // std.scan additionally accepts the typed `!table` operand.
@@ -41,6 +48,53 @@ fn registry_covers_p1b_ops_with_expected_arity() {
         OpInfo::arity(lookup_op("std.scan").expect("std.scan").operands),
         (0, 1)
     );
+}
+
+/// P1c-2 expression ops are registered, pure and standard/portable, and every
+/// one produces a scalar (`!expr` / `!bool`) result.
+#[test]
+fn registry_covers_p1c2_expression_ops() {
+    let names = [
+        "std.column",
+        "std.literal",
+        "std.binary",
+        "std.unary",
+        "std.cast",
+        "std.function",
+        "std.case",
+        "std.is_null",
+        "std.in_list",
+        "std.between",
+        "std.like",
+        "std.nested",
+    ];
+    for name in names {
+        let info = lookup_op(name).unwrap_or_else(|| panic!("`{name}` is not registered"));
+        assert!(info.is_pure(), "{name} must be pure");
+        assert!(
+            matches!(
+                info.portability,
+                Portability::Standard | Portability::Portable
+            ),
+            "{name} has unexpected portability {:?}",
+            info.portability
+        );
+        assert_eq!(OpInfo::arity(info.results), (1, 1), "{name}");
+        for port in info.results {
+            let scalar = Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]);
+            assert!(
+                port.constraint == Constraint::Bool || port.constraint == scalar,
+                "{name} result port `{}` is not scalar: {:?}",
+                port.name,
+                port.constraint
+            );
+        }
+    }
+    // Predicate-only ops must return `!bool` rather than a free-form scalar.
+    for name in ["std.is_null", "std.in_list", "std.between", "std.like"] {
+        let info = lookup_op(name).expect("predicate op");
+        assert_eq!(info.results[0].constraint, Constraint::Bool, "{name}");
+    }
 }
 
 #[test]

@@ -1,10 +1,12 @@
-//! P1b structural bridge tests: every `Plan` variant must survive
+//! P1b structural bridge tests plus P1c-2 expression SSA coverage: every
+//! `Plan` variant and every supported core expression must survive
 //! `Plan -> SSA -> Plan` and produce a verifier-clean module.
 
 use dendro_ir::{verify, Attr};
 use dendro_sql::agg::AggCall;
 use dendro_sql::plan::{Plan, ScanVersion, WindowCall};
 use dendro_sql::ssa_bridge::{plan_to_ssa, ssa_to_plan};
+use sqlparser::ast::Expr;
 
 fn e(text: &str) -> sqlparser::ast::Expr {
     dendro_sql::plan::parse_expr_text_pub(text)
@@ -19,11 +21,14 @@ fn scan(table: &str) -> Plan {
     }
 }
 
+fn ssa(plan: &Plan) -> (dendro_ir::Module, dendro_ir::ValueId) {
+    plan_to_ssa(plan).unwrap_or_else(|err| panic!("plan_to_ssa failed for {plan:?}: {err}"))
+}
+
 fn roundtrip(plan: &Plan) {
-    let (module, root) = plan_to_ssa(plan);
-    verify(&module).unwrap_or_else(|errors| {
-        panic!("plan_to_ssa produced an invalid module: {errors:?}")
-    });
+    let (module, root) = ssa(plan);
+    verify(&module)
+        .unwrap_or_else(|errors| panic!("plan_to_ssa produced an invalid module: {errors:?}"));
     let back = ssa_to_plan(&module, root)
         .unwrap_or_else(|err| panic!("ssa_to_plan failed for {plan:?}: {err}"));
     assert_eq!(&back, plan);
@@ -247,7 +252,11 @@ fn iterative_scan_round_trips_options() {
 fn project_round_trips_all_shapes() {
     let input = Box::new(scan("t"));
     roundtrip(&Plan::Project {
-        exprs: vec![e("id"), e("a + b"), e("CASE WHEN c > 0 THEN 'x' ELSE 'y' END")],
+        exprs: vec![
+            e("id"),
+            e("a + b"),
+            e("CASE WHEN c > 0 THEN 'x' ELSE 'y' END"),
+        ],
         names: vec!["id".into(), "sum".into(), "label".into()],
         wildcard: false,
         prefixes: vec![],
@@ -311,18 +320,18 @@ fn unreconstructible_expression_is_an_explicit_error() {
         pred: e("id > 1"),
         input: Box::new(scan("t")),
     };
-    let (mut module, root) = plan_to_ssa(&plan);
-    let expr_op = module
+    let (mut module, root) = ssa(&plan);
+    let literal = module
         .ops
         .iter_mut()
-        .find(|op| op.name == "std.expr")
-        .expect("filter lowers a std.expr op");
-    expr_op
+        .find(|op| op.name == "std.literal")
+        .expect("typed lowering emits std.literal");
+    literal
         .attrs
-        .insert("text".into(), Attr::Str("id >".into()));
+        .insert("kind".into(), Attr::Str("bogus".into()));
     let err = ssa_to_plan(&module, root).expect_err("invalid expression must fail");
     assert!(
-        err.contains("unsupported expression"),
+        err.contains("unsupported literal kind"),
         "unexpected error: {err}"
     );
 }
@@ -333,7 +342,7 @@ fn wrong_predicate_type_is_an_explicit_error() {
         pred: e("id > 1"),
         input: Box::new(scan("t")),
     };
-    let (mut module, root) = plan_to_ssa(&plan);
+    let (mut module, root) = ssa(&plan);
     for value in &mut module.values {
         if value.ty == dendro_ir::Type::Bool {
             value.ty = dendro_ir::Type::Other("expr".into());
@@ -341,4 +350,288 @@ fn wrong_predicate_type_is_an_explicit_error() {
     }
     let err = ssa_to_plan(&module, root).expect_err("non-bool predicate must fail");
     assert!(err.contains("expected !bool"), "unexpected error: {err}");
+}
+
+// ---------------------------------------------------------------------------
+// P1c-2: expression SSA coverage
+// ---------------------------------------------------------------------------
+
+fn project_expr_roundtrip(text: &str) -> Expr {
+    let plan = Plan::Project {
+        exprs: vec![e(text)],
+        names: vec!["x".into()],
+        wildcard: false,
+        prefixes: vec![],
+        input: Box::new(scan("t")),
+    };
+    let (module, root) = ssa(&plan);
+    verify(&module).unwrap_or_else(|errors| {
+        panic!("expression `{text}` produced an invalid module: {errors:?}")
+    });
+    let back = ssa_to_plan(&module, root)
+        .unwrap_or_else(|err| panic!("ssa_to_plan failed for `{text}`: {err}"));
+    assert_eq!(back, plan, "expression `{text}` did not round-trip");
+    let Plan::Project { exprs, .. } = back else {
+        unreachable!()
+    };
+    exprs.into_iter().next().expect("one projection expression")
+}
+
+#[test]
+fn expression_roundtrip_covers_core_variants() {
+    let cases = [
+        "id",
+        "u.id",
+        "\"Mixed\".id",
+        "42",
+        "3.14",
+        "'hello'",
+        "TRUE",
+        "FALSE",
+        "NULL",
+        "$1",
+        "a + b * 2",
+        "a - 1",
+        "a / 2",
+        "a % 2",
+        "a || 'x'",
+        "a = 1",
+        "a <> 1",
+        "a < 1",
+        "a >= 1",
+        "a AND b",
+        "a OR b",
+        "-a",
+        "+a",
+        "NOT a",
+        "(a + 1)",
+        "a IS NULL",
+        "a IS NOT NULL",
+        "a IN (1, 2, 3)",
+        "a NOT IN (1, 2)",
+        "a BETWEEN 1 AND 2",
+        "a NOT BETWEEN 1 AND 2",
+        "CAST(a AS INTEGER)",
+        "CAST(a AS VARCHAR(10))",
+        "f(a, 1)",
+        "f()",
+        "COUNT(*)",
+        "CURRENT_TIMESTAMP",
+        "CASE WHEN a > 0 THEN 'x' ELSE 'y' END",
+        "CASE a WHEN 1 THEN 'x' END",
+        "a LIKE 'x%'",
+        "a NOT LIKE 'x%'",
+    ];
+    for text in cases {
+        let expr = project_expr_roundtrip(text);
+        assert_eq!(expr.to_string(), e(text).to_string(), "display {text}");
+    }
+}
+
+#[test]
+fn nested_arithmetic_and_boolean_typing_round_trips() {
+    let cases = [
+        "NOT (a > 1 AND b < 2)",
+        "(a + b) * (c - 1)",
+        "CASE WHEN (a IN (1, 2) OR b IS NULL) THEN 0 ELSE 1 END",
+        "CAST((a + 1) AS BIGINT) = 2",
+        "f(CASE WHEN a THEN 1 END, b || 'x')",
+    ];
+    for text in cases {
+        project_expr_roundtrip(text);
+    }
+}
+
+#[test]
+fn core_plan_positions_use_typed_ops_and_never_std_expr() {
+    let plan = Plan::Sort {
+        keys: vec![(e("u.id"), false), (e("u.name"), true)],
+        input: Box::new(Plan::Project {
+            exprs: vec![e("u.id + 1"), e("CASE WHEN u.age >= 18 THEN 1 ELSE 0 END")],
+            names: vec!["id".into(), "adult".into()],
+            wildcard: false,
+            prefixes: vec![],
+            input: Box::new(Plan::Join {
+                kind: "inner",
+                on: e("u.dept = d.id"),
+                left: Box::new(Plan::Filter {
+                    pred: e("u.active = TRUE"),
+                    input: Box::new(scan("users")),
+                }),
+                right: Box::new(Plan::SemiJoin {
+                    key: e("u.id"),
+                    negated: false,
+                    sub: Box::new(Plan::Project {
+                        exprs: vec![e("d.id")],
+                        names: vec!["id".into()],
+                        wildcard: false,
+                        prefixes: vec![],
+                        input: Box::new(scan("depts")),
+                    }),
+                    input: Box::new(Plan::Distinct {
+                        input: Box::new(Plan::Scan {
+                            table: "members".into(),
+                            alias: Some("u".into()),
+                            version: None,
+                        }),
+                    }),
+                }),
+            }),
+        }),
+    };
+    let (module, root) = ssa(&plan);
+    verify(&module).expect("typed core plan must verify");
+    assert!(
+        module.ops.iter().all(|op| op.name != "std.expr"),
+        "core positions must not fall back to std.expr"
+    );
+    let op_names: std::collections::BTreeSet<&str> =
+        module.ops.iter().map(|op| op.name.as_str()).collect();
+    for expected in [
+        "std.filter",
+        "std.join",
+        "std.semi_join",
+        "std.project",
+        "std.sort",
+        "std.column",
+        "std.binary",
+        "std.literal",
+        "std.case",
+    ] {
+        assert!(
+            op_names.contains(expected),
+            "missing `{expected}` in {op_names:?}"
+        );
+    }
+    let back = ssa_to_plan(&module, root).expect("typed core plan decodes");
+    assert_eq!(back, plan);
+}
+
+#[test]
+fn unsupported_core_expression_is_an_explicit_error() {
+    for text in ["a IS DISTINCT FROM b", "a SIMILAR TO 'x%'"] {
+        let plan = Plan::Project {
+            exprs: vec![e(text)],
+            names: vec!["x".into()],
+            wildcard: false,
+            prefixes: vec![],
+            input: Box::new(scan("t")),
+        };
+        let err = plan_to_ssa(&plan).expect_err("unsupported expression must fail");
+        assert!(
+            err.contains("unsupported expression"),
+            "unexpected error for `{text}`: {err}"
+        );
+    }
+    let plan = Plan::Filter {
+        pred: e("a IN (SELECT x FROM t)"),
+        input: Box::new(scan("t")),
+    };
+    let err = plan_to_ssa(&plan).expect_err("InSubquery must not fall back to text");
+    assert!(
+        err.contains("unsupported expression"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn legacy_std_expr_module_still_decodes() {
+    use std::collections::BTreeMap;
+
+    let plan_ty = dendro_ir::Type::Other("plan".into());
+    let mut module = dendro_ir::Module::new();
+    let (_func, entry) = module.add_function("plan", vec![], plan_ty.clone());
+    let (_values, values) = module.add_op(
+        entry,
+        "std.values",
+        vec![],
+        vec![plan_ty.clone()],
+        BTreeMap::new(),
+        vec![],
+    );
+    let mut attrs = BTreeMap::new();
+    attrs.insert("text".into(), Attr::Str("id > 1".into()));
+    let (_expr, pred) = module.add_op(
+        entry,
+        "std.expr",
+        vec![],
+        vec![dendro_ir::Type::Bool],
+        attrs,
+        vec![],
+    );
+    let (_filter, filtered) = module.add_op(
+        entry,
+        "std.filter",
+        vec![values[0], pred[0]],
+        vec![plan_ty],
+        BTreeMap::new(),
+        vec![],
+    );
+    module.add_op(
+        entry,
+        "std.return",
+        vec![filtered[0]],
+        vec![],
+        BTreeMap::new(),
+        vec![],
+    );
+
+    let plan = ssa_to_plan(&module, filtered[0]).expect("legacy std.expr module decodes");
+    assert_eq!(
+        plan,
+        Plan::Filter {
+            pred: e("id > 1"),
+            input: Box::new(Plan::Values),
+        }
+    );
+}
+
+#[test]
+fn aggregate_and_window_expressions_stay_attributes_until_p1c3() {
+    let plan = Plan::Aggregate {
+        keys: vec![e("dept")],
+        aggs: vec![AggCall {
+            func: "sum".into(),
+            arg: Some(e("amount")),
+            distinct: false,
+            is_star: false,
+            display: "SUM(amount)".into(),
+        }],
+        input: Box::new(Plan::Window {
+            calls: vec![WindowCall {
+                func: "row_number".into(),
+                arg: None,
+                partition_by: vec![e("dept")],
+                order_by: vec![(e("id"), true)],
+                synth_col: "__w0".into(),
+                display: "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id ASC)".into(),
+            }],
+            input: Box::new(scan("payroll")),
+        }),
+    };
+    let (module, root) = ssa(&plan);
+    verify(&module).expect("aggregate/window text attributes still verify");
+    let aggregate = module
+        .ops
+        .iter()
+        .find(|op| op.name == "std.aggregate")
+        .expect("std.aggregate");
+    assert_eq!(
+        aggregate.operands.len(),
+        1,
+        "TODO(P1c-3): aggregate keys/args are not SSA operands yet"
+    );
+    assert!(aggregate.attrs.contains_key("keys_len"));
+    let window = module
+        .ops
+        .iter()
+        .find(|op| op.name == "std.window")
+        .expect("std.window");
+    assert_eq!(
+        window.operands.len(),
+        1,
+        "TODO(P1c-3): window calls are not SSA operands yet"
+    );
+    assert!(window.attrs.contains_key("calls_len"));
+    assert_eq!(ssa_to_plan(&module, root).expect("decodes"), plan);
 }

@@ -1,27 +1,44 @@
 //! Structural bridge between the v1 [`Plan`] IR and the v2 `dendro-ir` SSA.
 //!
-//! Scope (P1b): **structure only**.  Every [`Plan`] variant lowers to a
-//! `std.*` operation and can be rebuilt into an equal `Plan`.  The bridge
-//! deliberately does not model relational schemas or expression semantics:
+//! Scope (P1b structure + P1c-2 expression SSA).  Every [`Plan`] variant lowers
+//! to a `std.*` operation and can be rebuilt into an equal `Plan`:
 //!
 //! - relation values use `!plan` (`Type::Other("plan")`);
-//! - SQL expressions are **opaque** `std.expr` operations/attributes holding
-//!   `sqlparser::ast::Expr::to_string()`; predicates (`std.filter` input,
-//!   `std.join` condition) yield `!bool`, all other opaque expressions yield
+//! - core expressions are **typed SSA** values: `std.column`, `std.literal`,
+//!   `std.binary`, `std.unary`, `std.cast`, `std.function`, `std.case`,
+//!   `std.is_null`, `std.in_list`, `std.between`, `std.like`, `std.nested`.
+//!   Predicates yield `!bool`; other scalar expressions yield
 //!   `Type::Other("expr")`.
 //!
-//! `std.expr` is a placeholder.  P1c replaces it with real expression SSA
-//! (const/column/binary/unary/cast/function/case/...); do not mistake the
-//! structural round-trip for expression lowering.
+//! Core positions that are typed in this pass:
 //!
-//! Text reconstruction is fail-closed: an expression that cannot be parsed
-//! back from `SELECT <text>` with a stable display form is reported as an
-//! explicit `Unsupported` error, never silently approximated.
+//! - `Plan::Filter.pred`, `Plan::Join.on`, `Plan::SemiJoin.key`
+//! - `Plan::Project.exprs`, `Plan::Sort.keys`
+//!
+//! Unsupported `sqlparser::ast::Expr` variants in those positions are an
+//! explicit [`Unsupported`](plan_to_ssa) error; lowering never falls back to the
+//! opaque `std.expr` op.  `std.expr` remains *readable* by [`ssa_to_plan`] so
+//! modules produced by P1b stay decodable.
+//!
+//! TODO(P1c-3): `Plan::Aggregate.keys`, `AggCall.arg` and `Plan::Window.calls`
+//! still carry `sqlparser` display text in attributes.  They are deliberately
+//! **not** claimed as expression SSA by this pass; do not read the typed core
+//! coverage as "all expressions are SSA".
+//!
+//! Text reconstruction for the legacy opaque form is fail-closed: an expression
+//! that cannot be parsed back from `SELECT <text>` with a stable display form is
+//! reported as an explicit error, never silently approximated.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use dendro_ir::{Attr, BlockId, Module, Operation, Type, ValueDef, ValueId};
-use sqlparser::ast::{Expr, SetExpr, Statement};
+use sqlparser::ast::helpers::attached_token::AttachedToken;
+use sqlparser::ast::{
+    BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart, SelectItem,
+    SetExpr, Statement, UnaryOperator, Value, ValueWithSpan,
+};
+use sqlparser::tokenizer::{Span, Token};
 
 use crate::agg::AggCall;
 use crate::dialect::SqlDialect;
@@ -46,14 +63,15 @@ fn expr_type(predicate: bool) -> Type {
 
 /// Lower a plan tree to a single-function SSA module.
 ///
-/// The returned [`ValueId`] is the plan root.  Lowering is always total: an
-/// `Expr` always has a textual display form.  Losslessness is checked on the
-/// reverse direction ([`ssa_to_plan`]), where an unreconstructible expression
-/// returns an explicit `Unsupported` error.
-pub fn plan_to_ssa(plan: &Plan) -> (Module, ValueId) {
+/// The returned [`ValueId`] is the plan root.  Lowering is **strict**: an
+/// expression variant without typed SSA support in a core position returns an
+/// explicit `Unsupported` error instead of a lossy `std.expr` fallback.
+///
+/// Losslessness is also checked on the reverse direction ([`ssa_to_plan`]).
+pub fn plan_to_ssa(plan: &Plan) -> Result<(Module, ValueId), String> {
     let mut module = Module::new();
     let (_func, entry) = module.add_function("plan", Vec::new(), plan_type());
-    let root = lower_plan(&mut module, entry, plan);
+    let root = lower_plan(&mut module, entry, plan)?;
     module.add_op(
         entry,
         "std.return",
@@ -62,14 +80,15 @@ pub fn plan_to_ssa(plan: &Plan) -> (Module, ValueId) {
         Attrs::new(),
         Vec::new(),
     );
-    (module, root)
+    Ok((module, root))
 }
 
 /// Rebuild a plan tree from the value `root` in `module`.
 ///
 /// This is intentionally strict: unknown ops/attributes, malformed typed
-/// attributes, cyclic value graphs, and expression texts that do not parse
-/// back losslessly all return `Err(String)`.
+/// attributes, cyclic value graphs, and expression texts that do not parse back
+/// losslessly all return `Err(String)`.  Legacy P1b `std.expr` operands and
+/// attribute-encoded project/sort expressions are still accepted.
 pub fn ssa_to_plan(module: &Module, root: ValueId) -> Result<Plan, String> {
     let ty = &module
         .values
@@ -96,40 +115,36 @@ fn add_plan_op(
     operands: Vec<ValueId>,
     attrs: Attrs,
 ) -> ValueId {
-    let (_op, mut results) = module.add_op(
-        block,
-        name,
-        operands,
-        vec![plan_type()],
-        attrs,
-        Vec::new(),
-    );
+    let (_op, mut results) =
+        module.add_op(block, name, operands, vec![plan_type()], attrs, Vec::new());
     results.remove(0)
 }
 
-/// Opaque expression op.  P1c replaces this with real expression SSA.
-fn lower_expr(
+fn add_expr_op(
     module: &mut Module,
     block: BlockId,
-    expr: &Expr,
-    predicate: bool,
+    name: &str,
+    operands: Vec<ValueId>,
+    attrs: Attrs,
+    ty: Type,
 ) -> ValueId {
-    let mut attrs = Attrs::new();
-    put_str(&mut attrs, "text", expr.to_string());
-    let (_op, results) = module.add_op(
-        block,
-        "std.expr",
-        Vec::new(),
-        vec![expr_type(predicate)],
-        attrs,
-        Vec::new(),
-    );
-    results[0]
+    let (_op, mut results) = module.add_op(block, name, operands, vec![ty], attrs, Vec::new());
+    results.remove(0)
 }
 
-fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> ValueId {
+fn unsupported_expr(expr: &Expr) -> String {
+    format!("unsupported expression `{expr}`: no typed SSA lowering in P1c-2")
+}
+
+fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> Result<ValueId, String> {
     match plan {
-        Plan::Values => add_plan_op(module, block, "std.values", Vec::new(), Attrs::new()),
+        Plan::Values => Ok(add_plan_op(
+            module,
+            block,
+            "std.values",
+            Vec::new(),
+            Attrs::new(),
+        )),
         Plan::Scan {
             table,
             alias,
@@ -152,18 +167,18 @@ fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> ValueId {
                     }
                 }
             }
-            add_plan_op(module, block, "std.scan", Vec::new(), attrs)
+            Ok(add_plan_op(module, block, "std.scan", Vec::new(), attrs))
         }
         Plan::Filter { pred, input } => {
-            let input = lower_plan(module, block, input);
-            let pred = lower_expr(module, block, pred, true);
-            add_plan_op(
+            let input = lower_plan(module, block, input)?;
+            let pred = lower_expr(module, block, pred, true)?;
+            Ok(add_plan_op(
                 module,
                 block,
                 "std.filter",
                 vec![input, pred],
                 Attrs::new(),
-            )
+            ))
         }
         Plan::Join {
             kind,
@@ -171,12 +186,18 @@ fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> ValueId {
             left,
             right,
         } => {
-            let left = lower_plan(module, block, left);
-            let right = lower_plan(module, block, right);
-            let on = lower_expr(module, block, on, true);
+            let left = lower_plan(module, block, left)?;
+            let right = lower_plan(module, block, right)?;
+            let on = lower_expr(module, block, on, true)?;
             let mut attrs = Attrs::new();
             put_str(&mut attrs, "kind", *kind);
-            add_plan_op(module, block, "std.join", vec![left, right, on], attrs)
+            Ok(add_plan_op(
+                module,
+                block,
+                "std.join",
+                vec![left, right, on],
+                attrs,
+            ))
         }
         Plan::SemiJoin {
             key,
@@ -184,35 +205,49 @@ fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> ValueId {
             sub,
             input,
         } => {
-            let input = lower_plan(module, block, input);
-            let sub = lower_plan(module, block, sub);
-            let key = lower_expr(module, block, key, false);
+            let input = lower_plan(module, block, input)?;
+            let sub = lower_plan(module, block, sub)?;
+            let key = lower_expr(module, block, key, false)?;
             let mut attrs = Attrs::new();
             put_bool(&mut attrs, "negated", *negated);
-            add_plan_op(
+            Ok(add_plan_op(
                 module,
                 block,
                 "std.semi_join",
                 vec![input, sub, key],
                 attrs,
-            )
+            ))
         }
         Plan::Aggregate { keys, aggs, input } => {
-            let input = lower_plan(module, block, input);
+            let input = lower_plan(module, block, input)?;
             let mut attrs = Attrs::new();
+            // TODO(P1c-3): aggregate keys/arguments are still display text.
             put_exprs(&mut attrs, "keys", keys);
             put_aggs(&mut attrs, aggs);
-            add_plan_op(module, block, "std.aggregate", vec![input], attrs)
+            Ok(add_plan_op(
+                module,
+                block,
+                "std.aggregate",
+                vec![input],
+                attrs,
+            ))
         }
         Plan::Distinct { input } => {
-            let input = lower_plan(module, block, input);
-            add_plan_op(module, block, "std.distinct", vec![input], Attrs::new())
+            let input = lower_plan(module, block, input)?;
+            Ok(add_plan_op(
+                module,
+                block,
+                "std.distinct",
+                vec![input],
+                Attrs::new(),
+            ))
         }
         Plan::Window { calls, input } => {
-            let input = lower_plan(module, block, input);
+            let input = lower_plan(module, block, input)?;
             let mut attrs = Attrs::new();
+            // TODO(P1c-3): window calls (including their expressions) are text.
             put_calls(&mut attrs, calls);
-            add_plan_op(module, block, "std.window", vec![input], attrs)
+            Ok(add_plan_op(module, block, "std.window", vec![input], attrs))
         }
         Plan::Cte {
             name,
@@ -220,18 +255,30 @@ fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> ValueId {
             plan,
             body,
         } => {
-            let plan = lower_plan(module, block, plan);
-            let body = lower_plan(module, block, body);
+            let plan = lower_plan(module, block, plan)?;
+            let body = lower_plan(module, block, body)?;
             let mut attrs = Attrs::new();
             put_str(&mut attrs, "name", name);
             put_opt_strings(&mut attrs, "names", names.as_deref());
-            add_plan_op(module, block, "std.cte", vec![plan, body], attrs)
+            Ok(add_plan_op(
+                module,
+                block,
+                "std.cte",
+                vec![plan, body],
+                attrs,
+            ))
         }
         Plan::SubqueryScan { key, plan } => {
-            let plan = lower_plan(module, block, plan);
+            let plan = lower_plan(module, block, plan)?;
             let mut attrs = Attrs::new();
             put_str(&mut attrs, "key", key);
-            add_plan_op(module, block, "std.subquery_scan", vec![plan], attrs)
+            Ok(add_plan_op(
+                module,
+                block,
+                "std.subquery_scan",
+                vec![plan],
+                attrs,
+            ))
         }
         Plan::IterativeScan {
             name,
@@ -240,19 +287,19 @@ fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> ValueId {
             base,
             recursive,
         } => {
-            let base = lower_plan(module, block, base);
-            let recursive = lower_plan(module, block, recursive);
+            let base = lower_plan(module, block, base)?;
+            let recursive = lower_plan(module, block, recursive)?;
             let mut attrs = Attrs::new();
             put_str(&mut attrs, "name", name);
             put_bool(&mut attrs, "distinct", *distinct);
             put_opt_strings(&mut attrs, "names", names.as_deref());
-            add_plan_op(
+            Ok(add_plan_op(
                 module,
                 block,
                 "std.iterative_scan",
                 vec![base, recursive],
                 attrs,
-            )
+            ))
         }
         Plan::Project {
             exprs,
@@ -261,32 +308,43 @@ fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> ValueId {
             prefixes,
             input,
         } => {
-            let input = lower_plan(module, block, input);
+            let input = lower_plan(module, block, input)?;
+            let mut operands = Vec::with_capacity(exprs.len() + 1);
+            operands.push(input);
+            for expr in exprs {
+                operands.push(lower_expr(module, block, expr, false)?);
+            }
             let mut attrs = Attrs::new();
-            put_exprs(&mut attrs, "exprs", exprs);
             put_strings(&mut attrs, "names", names);
             put_bool(&mut attrs, "wildcard", *wildcard);
             put_strings(&mut attrs, "prefixes", prefixes);
-            add_plan_op(module, block, "std.project", vec![input], attrs)
+            Ok(add_plan_op(module, block, "std.project", operands, attrs))
         }
         Plan::Sort { keys, input } => {
-            let input = lower_plan(module, block, input);
+            let input = lower_plan(module, block, input)?;
+            let mut operands = Vec::with_capacity(keys.len() + 1);
+            operands.push(input);
+            for (expr, _) in keys {
+                operands.push(lower_expr(module, block, expr, false)?);
+            }
             let mut attrs = Attrs::new();
-            put_sort_keys(&mut attrs, keys);
-            add_plan_op(module, block, "std.sort", vec![input], attrs)
+            for (index, (_, asc)) in keys.iter().enumerate() {
+                put_bool(&mut attrs, &format!("sort_keys.{index}.asc"), *asc);
+            }
+            Ok(add_plan_op(module, block, "std.sort", operands, attrs))
         }
         Plan::Limit {
             limit,
             offset,
             input,
         } => {
-            let input = lower_plan(module, block, input);
+            let input = lower_plan(module, block, input)?;
             let mut attrs = Attrs::new();
             if let Some(limit) = limit {
                 attrs.insert("limit".to_string(), Attr::Int(*limit as i64));
             }
             attrs.insert("offset".to_string(), Attr::Int(*offset as i64));
-            add_plan_op(module, block, "std.limit", vec![input], attrs)
+            Ok(add_plan_op(module, block, "std.limit", vec![input], attrs))
         }
         Plan::SetOp {
             op,
@@ -294,12 +352,555 @@ fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> ValueId {
             left,
             right,
         } => {
-            let left = lower_plan(module, block, left);
-            let right = lower_plan(module, block, right);
+            let left = lower_plan(module, block, left)?;
+            let right = lower_plan(module, block, right)?;
             let mut attrs = Attrs::new();
             put_str(&mut attrs, "op", *op);
             put_bool(&mut attrs, "all", *all);
-            add_plan_op(module, block, "std.setop", vec![left, right], attrs)
+            Ok(add_plan_op(
+                module,
+                block,
+                "std.setop",
+                vec![left, right],
+                attrs,
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression lowering: sqlparser::ast::Expr -> typed SSA
+// ---------------------------------------------------------------------------
+
+fn lower_expr(
+    module: &mut Module,
+    block: BlockId,
+    expr: &Expr,
+    predicate: bool,
+) -> Result<ValueId, String> {
+    match expr {
+        Expr::Identifier(ident) => {
+            lower_column(module, block, std::slice::from_ref(ident), predicate)
+        }
+        Expr::CompoundIdentifier(idents) => lower_column(module, block, idents, predicate),
+        Expr::Value(value) => lower_literal(module, block, value, predicate, expr),
+        Expr::Nested(inner) => {
+            let inner = lower_expr(module, block, inner, predicate)?;
+            let ty = module.value_type(inner).clone();
+            Ok(add_expr_op(
+                module,
+                block,
+                "std.nested",
+                vec![inner],
+                Attrs::new(),
+                ty,
+            ))
+        }
+        Expr::BinaryOp { left, op, right } => {
+            lower_binary(module, block, left, op, right, predicate, expr)
+        }
+        Expr::UnaryOp { op, expr: inner } => lower_unary(module, block, op, inner, predicate, expr),
+        Expr::Cast {
+            kind,
+            expr: inner,
+            data_type,
+            array,
+            format,
+        } => lower_cast(
+            module,
+            block,
+            kind,
+            inner,
+            data_type,
+            *array,
+            format.is_some(),
+            predicate,
+            expr,
+        ),
+        Expr::Function(function) => lower_function(module, block, function, predicate, expr),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => lower_case(
+            module,
+            block,
+            operand.as_deref(),
+            conditions,
+            else_result.as_deref(),
+            predicate,
+        ),
+        Expr::IsNull(inner) => lower_is_null(module, block, inner, false),
+        Expr::IsNotNull(inner) => lower_is_null(module, block, inner, true),
+        Expr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => lower_in_list(module, block, inner, list, *negated),
+        Expr::Between {
+            expr: inner,
+            negated,
+            low,
+            high,
+        } => lower_between(module, block, inner, low, high, *negated),
+        Expr::Like {
+            negated,
+            any,
+            expr: inner,
+            pattern,
+            escape_char,
+        } => lower_like(
+            module,
+            block,
+            inner,
+            pattern,
+            escape_char,
+            *negated,
+            *any,
+            expr,
+        ),
+        _ => Err(unsupported_expr(expr)),
+    }
+}
+
+fn lower_column(
+    module: &mut Module,
+    block: BlockId,
+    idents: &[Ident],
+    predicate: bool,
+) -> Result<ValueId, String> {
+    let mut attrs = Attrs::new();
+    put_ident_parts(&mut attrs, "part", idents);
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.column",
+        Vec::new(),
+        attrs,
+        expr_type(predicate),
+    ))
+}
+
+fn lower_literal(
+    module: &mut Module,
+    block: BlockId,
+    value: &ValueWithSpan,
+    predicate: bool,
+    original: &Expr,
+) -> Result<ValueId, String> {
+    let mut attrs = Attrs::new();
+    match &value.value {
+        Value::Number(text, long) => {
+            put_str(&mut attrs, "kind", "number");
+            put_str(&mut attrs, "value", text);
+            put_bool(&mut attrs, "long", *long);
+        }
+        Value::SingleQuotedString(text) => {
+            put_str(&mut attrs, "kind", "string");
+            put_str(&mut attrs, "value", text);
+        }
+        Value::Boolean(value) => {
+            put_str(&mut attrs, "kind", "bool");
+            put_str(&mut attrs, "value", value.to_string());
+        }
+        Value::Null => {
+            put_str(&mut attrs, "kind", "null");
+        }
+        Value::Placeholder(name) => {
+            put_str(&mut attrs, "kind", "placeholder");
+            put_str(&mut attrs, "value", name);
+        }
+        _ => return Err(unsupported_expr(original)),
+    }
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.literal",
+        Vec::new(),
+        attrs,
+        expr_type(predicate),
+    ))
+}
+
+fn lower_binary(
+    module: &mut Module,
+    block: BlockId,
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    predicate: bool,
+    original: &Expr,
+) -> Result<ValueId, String> {
+    let op_text = binary_op_text(op).ok_or_else(|| unsupported_expr(original))?;
+    let left = lower_expr(module, block, left, false)?;
+    let right = lower_expr(module, block, right, false)?;
+    let mut attrs = Attrs::new();
+    put_str(&mut attrs, "op", op_text);
+    let ty = expr_type(predicate || is_predicate_binary(op));
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.binary",
+        vec![left, right],
+        attrs,
+        ty,
+    ))
+}
+
+fn lower_unary(
+    module: &mut Module,
+    block: BlockId,
+    op: &UnaryOperator,
+    inner: &Expr,
+    predicate: bool,
+    original: &Expr,
+) -> Result<ValueId, String> {
+    let op_text = unary_op_text(op).ok_or_else(|| unsupported_expr(original))?;
+    let inner = lower_expr(module, block, inner, false)?;
+    let mut attrs = Attrs::new();
+    put_str(&mut attrs, "op", op_text);
+    let ty = expr_type(predicate || matches!(op, UnaryOperator::Not));
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.unary",
+        vec![inner],
+        attrs,
+        ty,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_cast(
+    module: &mut Module,
+    block: BlockId,
+    kind: &CastKind,
+    inner: &Expr,
+    data_type: &DataType,
+    array: bool,
+    has_format: bool,
+    predicate: bool,
+    original: &Expr,
+) -> Result<ValueId, String> {
+    if array || has_format {
+        return Err(unsupported_expr(original));
+    }
+    let kind_text = cast_kind_text(kind).ok_or_else(|| unsupported_expr(original))?;
+    let inner = lower_expr(module, block, inner, false)?;
+    let mut attrs = Attrs::new();
+    put_str(&mut attrs, "kind", kind_text);
+    put_str(&mut attrs, "data_type", data_type.to_string());
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.cast",
+        vec![inner],
+        attrs,
+        expr_type(predicate),
+    ))
+}
+
+fn lower_function(
+    module: &mut Module,
+    block: BlockId,
+    function: &Function,
+    predicate: bool,
+    original: &Expr,
+) -> Result<ValueId, String> {
+    if function.uses_odbc_syntax
+        || function.filter.is_some()
+        || function.null_treatment.is_some()
+        || function.over.is_some()
+        || !function.within_group.is_empty()
+        || !matches!(&function.parameters, FunctionArguments::None)
+    {
+        return Err(unsupported_expr(original));
+    }
+    let name =
+        ident_parts_of_object_name(&function.name).ok_or_else(|| unsupported_expr(original))?;
+    let (args_style, args) = match &function.args {
+        FunctionArguments::None => ("none", &[][..]),
+        FunctionArguments::List(list) => {
+            if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+                return Err(unsupported_expr(original));
+            }
+            ("list", list.args.as_slice())
+        }
+        FunctionArguments::Subquery(_) => return Err(unsupported_expr(original)),
+    };
+
+    let mut attrs = Attrs::new();
+    put_ident_parts(&mut attrs, "name", &name);
+    put_str(&mut attrs, "args_style", args_style);
+    put_len(&mut attrs, "args_len", args.len());
+    let mut operands = Vec::with_capacity(args.len());
+    for (index, arg) in args.iter().enumerate() {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                put_str(&mut attrs, &format!("args.{index}.kind"), "expr");
+                operands.push(lower_expr(module, block, expr, false)?);
+            }
+            FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {
+                put_str(&mut attrs, &format!("args.{index}.kind"), "wildcard");
+            }
+            _ => return Err(unsupported_expr(original)),
+        }
+    }
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.function",
+        operands,
+        attrs,
+        expr_type(predicate),
+    ))
+}
+
+fn lower_case(
+    module: &mut Module,
+    block: BlockId,
+    operand: Option<&Expr>,
+    conditions: &[CaseWhen],
+    else_result: Option<&Expr>,
+    predicate: bool,
+) -> Result<ValueId, String> {
+    let mut attrs = Attrs::new();
+    put_bool(&mut attrs, "operand", operand.is_some());
+    put_len(&mut attrs, "when_count", conditions.len());
+    put_bool(&mut attrs, "has_else", else_result.is_some());
+    let mut operands = Vec::with_capacity(1 + conditions.len() * 2 + 1);
+    if let Some(operand) = operand {
+        operands.push(lower_expr(module, block, operand, false)?);
+    }
+    for condition in conditions {
+        operands.push(lower_expr(module, block, &condition.condition, false)?);
+        operands.push(lower_expr(module, block, &condition.result, false)?);
+    }
+    if let Some(else_result) = else_result {
+        operands.push(lower_expr(module, block, else_result, false)?);
+    }
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.case",
+        operands,
+        attrs,
+        expr_type(predicate),
+    ))
+}
+
+fn lower_is_null(
+    module: &mut Module,
+    block: BlockId,
+    inner: &Expr,
+    negated: bool,
+) -> Result<ValueId, String> {
+    let inner = lower_expr(module, block, inner, false)?;
+    let mut attrs = Attrs::new();
+    put_bool(&mut attrs, "negated", negated);
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.is_null",
+        vec![inner],
+        attrs,
+        Type::Bool,
+    ))
+}
+
+fn lower_in_list(
+    module: &mut Module,
+    block: BlockId,
+    inner: &Expr,
+    list: &[Expr],
+    negated: bool,
+) -> Result<ValueId, String> {
+    let mut operands = Vec::with_capacity(list.len() + 1);
+    operands.push(lower_expr(module, block, inner, false)?);
+    for item in list {
+        operands.push(lower_expr(module, block, item, false)?);
+    }
+    let mut attrs = Attrs::new();
+    put_bool(&mut attrs, "negated", negated);
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.in_list",
+        operands,
+        attrs,
+        Type::Bool,
+    ))
+}
+
+fn lower_between(
+    module: &mut Module,
+    block: BlockId,
+    inner: &Expr,
+    low: &Expr,
+    high: &Expr,
+    negated: bool,
+) -> Result<ValueId, String> {
+    let inner = lower_expr(module, block, inner, false)?;
+    let low = lower_expr(module, block, low, false)?;
+    let high = lower_expr(module, block, high, false)?;
+    let mut attrs = Attrs::new();
+    put_bool(&mut attrs, "negated", negated);
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.between",
+        vec![inner, low, high],
+        attrs,
+        Type::Bool,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_like(
+    module: &mut Module,
+    block: BlockId,
+    inner: &Expr,
+    pattern: &Expr,
+    escape_char: &Option<ValueWithSpan>,
+    negated: bool,
+    any: bool,
+    original: &Expr,
+) -> Result<ValueId, String> {
+    let inner = lower_expr(module, block, inner, false)?;
+    let pattern = lower_expr(module, block, pattern, false)?;
+    let mut attrs = Attrs::new();
+    put_bool(&mut attrs, "negated", negated);
+    put_bool(&mut attrs, "any", any);
+    if let Some(escape) = escape_char {
+        match &escape.value {
+            Value::SingleQuotedString(text) => put_str(&mut attrs, "escape", text),
+            _ => return Err(unsupported_expr(original)),
+        }
+    }
+    Ok(add_expr_op(
+        module,
+        block,
+        "std.like",
+        vec![inner, pattern],
+        attrs,
+        Type::Bool,
+    ))
+}
+
+/// Binary operators with typed SSA support; the key is the SQL operator text.
+fn binary_op_text(op: &BinaryOperator) -> Option<&'static str> {
+    match op {
+        BinaryOperator::Plus => Some("+"),
+        BinaryOperator::Minus => Some("-"),
+        BinaryOperator::Multiply => Some("*"),
+        BinaryOperator::Divide => Some("/"),
+        BinaryOperator::Modulo => Some("%"),
+        BinaryOperator::StringConcat => Some("||"),
+        BinaryOperator::Gt => Some(">"),
+        BinaryOperator::GtEq => Some(">="),
+        BinaryOperator::Lt => Some("<"),
+        BinaryOperator::LtEq => Some("<="),
+        BinaryOperator::Eq => Some("="),
+        BinaryOperator::NotEq => Some("<>"),
+        BinaryOperator::And => Some("AND"),
+        BinaryOperator::Or => Some("OR"),
+        _ => None,
+    }
+}
+
+fn binary_op_from_text(text: &str) -> Option<BinaryOperator> {
+    match text {
+        "+" => Some(BinaryOperator::Plus),
+        "-" => Some(BinaryOperator::Minus),
+        "*" => Some(BinaryOperator::Multiply),
+        "/" => Some(BinaryOperator::Divide),
+        "%" => Some(BinaryOperator::Modulo),
+        "||" => Some(BinaryOperator::StringConcat),
+        ">" => Some(BinaryOperator::Gt),
+        ">=" => Some(BinaryOperator::GtEq),
+        "<" => Some(BinaryOperator::Lt),
+        "<=" => Some(BinaryOperator::LtEq),
+        "=" => Some(BinaryOperator::Eq),
+        "<>" => Some(BinaryOperator::NotEq),
+        "AND" => Some(BinaryOperator::And),
+        "OR" => Some(BinaryOperator::Or),
+        _ => None,
+    }
+}
+
+fn is_predicate_binary(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::And
+            | BinaryOperator::Or
+            | BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+    )
+}
+
+fn unary_op_text(op: &UnaryOperator) -> Option<&'static str> {
+    match op {
+        UnaryOperator::Not => Some("NOT"),
+        UnaryOperator::Plus => Some("+"),
+        UnaryOperator::Minus => Some("-"),
+        _ => None,
+    }
+}
+
+fn unary_op_from_text(text: &str) -> Option<UnaryOperator> {
+    match text {
+        "NOT" => Some(UnaryOperator::Not),
+        "+" => Some(UnaryOperator::Plus),
+        "-" => Some(UnaryOperator::Minus),
+        _ => None,
+    }
+}
+
+fn cast_kind_text(kind: &CastKind) -> Option<&'static str> {
+    match kind {
+        CastKind::Cast => Some("cast"),
+        CastKind::TryCast => Some("try_cast"),
+        CastKind::SafeCast => Some("safe_cast"),
+        CastKind::DoubleColon => Some("double_colon"),
+    }
+}
+
+fn cast_kind_from_text(text: &str) -> Option<CastKind> {
+    match text {
+        "cast" => Some(CastKind::Cast),
+        "try_cast" => Some(CastKind::TryCast),
+        "safe_cast" => Some(CastKind::SafeCast),
+        "double_colon" => Some(CastKind::DoubleColon),
+        _ => None,
+    }
+}
+
+fn ident_parts_of_object_name(name: &ObjectName) -> Option<Vec<Ident>> {
+    let mut parts = Vec::with_capacity(name.0.len());
+    for part in &name.0 {
+        match part {
+            ObjectNamePart::Identifier(ident) => parts.push(ident.clone()),
+            ObjectNamePart::Function(_) => return None,
+        }
+    }
+    Some(parts)
+}
+
+// ---------------------------------------------------------------------------
+// Attribute helpers (lowering side)
+// ---------------------------------------------------------------------------
+
+fn put_ident_parts(attrs: &mut Attrs, prefix: &str, idents: &[Ident]) {
+    put_len(attrs, &format!("{prefix}_len"), idents.len());
+    for (index, ident) in idents.iter().enumerate() {
+        put_str(attrs, &format!("{prefix}.{index}.value"), &ident.value);
+        if let Some(quote) = ident.quote_style {
+            put_str(attrs, &format!("{prefix}.{index}.quote"), quote.to_string());
         }
     }
 }
@@ -346,14 +947,6 @@ fn put_exprs(attrs: &mut Attrs, prefix: &str, exprs: &[Expr]) {
     put_len(attrs, &format!("{prefix}_len"), exprs.len());
     for (index, expr) in exprs.iter().enumerate() {
         put_str(attrs, &format!("{prefix}.{index}"), expr.to_string());
-    }
-}
-
-fn put_sort_keys(attrs: &mut Attrs, keys: &[(Expr, bool)]) {
-    put_len(attrs, "sort_keys_len", keys.len());
-    for (index, (expr, asc)) in keys.iter().enumerate() {
-        put_str(attrs, &format!("sort_keys.{index}.expr"), expr.to_string());
-        put_bool(attrs, &format!("sort_keys.{index}.asc"), *asc);
     }
 }
 
@@ -418,17 +1011,15 @@ fn decode_plan_inner(
                 None => None,
                 Some("time") => {
                     let raw = get_str(op, "version_value")?;
-                    let ms = raw.parse::<i64>().map_err(|_| {
-                        format!("unsupported scan version timestamp `{raw}`")
-                    })?;
+                    let ms = raw
+                        .parse::<i64>()
+                        .map_err(|_| format!("unsupported scan version timestamp `{raw}`"))?;
                     Some(ScanVersion::AsOfTime(ms))
                 }
                 Some("hash") => Some(ScanVersion::AsOfHash(
                     get_str(op, "version_value")?.to_string(),
                 )),
-                Some(other) => {
-                    return Err(format!("unsupported scan version kind `{other}`"))
-                }
+                Some(other) => return Err(format!("unsupported scan version kind `{other}`")),
             };
             Ok(Plan::Scan {
                 table,
@@ -525,9 +1116,20 @@ fn decode_plan_inner(
             })
         }
         "std.project" => {
-            expect_operands(op, 1)?;
+            if op.operands.is_empty() {
+                return Err("unsupported `std.project`: missing input operand".to_string());
+            }
             let input = Box::new(decode_plan(module, op.operands[0], visiting)?);
-            let exprs = decode_exprs(op, "exprs")?;
+            // P1b modules stored projection text in `exprs.*` attributes.
+            let exprs = if op.attrs.contains_key("exprs_len") {
+                decode_exprs(op, "exprs")?
+            } else {
+                let mut exprs = Vec::with_capacity(op.operands.len() - 1);
+                for &value in &op.operands[1..] {
+                    exprs.push(decode_expr_operand(module, value, false)?);
+                }
+                exprs
+            };
             let names = get_strings(op, "names")?;
             let wildcard = get_bool(op, "wildcard")?;
             let prefixes = get_strings(op, "prefixes")?;
@@ -540,19 +1142,29 @@ fn decode_plan_inner(
             })
         }
         "std.sort" => {
-            expect_operands(op, 1)?;
+            if op.operands.is_empty() {
+                return Err("unsupported `std.sort`: missing input operand".to_string());
+            }
             let input = Box::new(decode_plan(module, op.operands[0], visiting)?);
-            let keys = decode_sort_keys(op)?;
+            // P1b modules stored sort-key text in `sort_keys.*` attributes.
+            let keys = if op.attrs.contains_key("sort_keys_len") {
+                decode_sort_keys(op)?
+            } else {
+                let mut keys = Vec::with_capacity(op.operands.len() - 1);
+                for index in 0..op.operands.len() - 1 {
+                    let expr = decode_expr_operand(module, op.operands[index + 1], false)?;
+                    let asc = get_bool(op, &format!("sort_keys.{index}.asc"))?;
+                    keys.push((expr, asc));
+                }
+                keys
+            };
             Ok(Plan::Sort { keys, input })
         }
         "std.limit" => {
             expect_operands(op, 1)?;
             let input = Box::new(decode_plan(module, op.operands[0], visiting)?);
             let limit = get_opt_int(op, "limit")?
-                .map(|n| {
-                    usize::try_from(n)
-                        .map_err(|_| format!("unsupported negative LIMIT {n}"))
-                })
+                .map(|n| usize::try_from(n).map_err(|_| format!("unsupported negative LIMIT {n}")))
                 .transpose()?;
             let offset = usize::try_from(get_int(op, "offset")?)
                 .map_err(|n| format!("unsupported negative OFFSET {n}"))?;
@@ -620,10 +1232,7 @@ fn decode_calls(op: &Operation) -> Result<Vec<WindowCall>, String> {
         let partition_len = get_len(op, &format!("{partition}_len"))?;
         let mut partition_by = Vec::with_capacity(partition_len);
         for j in 0..partition_len {
-            partition_by.push(expr_from_text(get_str(
-                op,
-                &format!("{partition}.{j}"),
-            )?)?);
+            partition_by.push(expr_from_text(get_str(op, &format!("{partition}.{j}"))?)?);
         }
         let order = format!("{prefix}.order");
         let order_len = get_len(op, &format!("{order}_len"))?;
@@ -647,18 +1256,17 @@ fn decode_calls(op: &Operation) -> Result<Vec<WindowCall>, String> {
     Ok(calls)
 }
 
+/// Legacy P1b helper: decode a `prefix.<i>` list of expression display texts.
 fn decode_exprs(op: &Operation, prefix: &str) -> Result<Vec<Expr>, String> {
     let len = get_len(op, &format!("{prefix}_len"))?;
     let mut exprs = Vec::with_capacity(len);
     for index in 0..len {
-        exprs.push(expr_from_text(get_str(
-            op,
-            &format!("{prefix}.{index}"),
-        )?)?);
+        exprs.push(expr_from_text(get_str(op, &format!("{prefix}.{index}"))?)?);
     }
     Ok(exprs)
 }
 
+/// Legacy P1b helper: decode `sort_keys.<i>.expr` + `.asc` attributes.
 fn decode_sort_keys(op: &Operation) -> Result<Vec<(Expr, bool)>, String> {
     let len = get_len(op, "sort_keys_len")?;
     let mut keys = Vec::with_capacity(len);
@@ -670,11 +1278,7 @@ fn decode_sort_keys(op: &Operation) -> Result<Vec<(Expr, bool)>, String> {
     Ok(keys)
 }
 
-fn decode_expr_operand(
-    module: &Module,
-    value: ValueId,
-    predicate: bool,
-) -> Result<Expr, String> {
+fn decode_expr_operand(module: &Module, value: ValueId, predicate: bool) -> Result<Expr, String> {
     let actual = &module
         .values
         .get(value.0 as usize)
@@ -685,14 +1289,349 @@ fn decode_expr_operand(
             "unsupported predicate type {actual:?}: expected !bool"
         ));
     }
+    let mut visiting = BTreeSet::new();
+    decode_expr(module, value, &mut visiting)
+}
+
+// ---------------------------------------------------------------------------
+// Expression decoding: typed SSA -> sqlparser::ast::Expr
+// ---------------------------------------------------------------------------
+
+fn decode_expr(
+    module: &Module,
+    value: ValueId,
+    visiting: &mut BTreeSet<ValueId>,
+) -> Result<Expr, String> {
+    if !visiting.insert(value) {
+        return Err(format!("unsupported cyclic expression value %{}", value.0));
+    }
+    let result = decode_expr_inner(module, value, visiting);
+    visiting.remove(&value);
+    result
+}
+
+fn decode_expr_inner(
+    module: &Module,
+    value: ValueId,
+    visiting: &mut BTreeSet<ValueId>,
+) -> Result<Expr, String> {
     let (op, _) = defining_op(module, value)?;
-    if op.name != "std.expr" {
+    match op.name.as_str() {
+        "std.expr" => {
+            // P1b compatibility: opaque display text is still readable.
+            expect_operands(op, 0)?;
+            expr_from_text(get_str(op, "text")?)
+        }
+        "std.column" => {
+            expect_operands(op, 0)?;
+            let idents = decode_ident_parts(op, "part")?;
+            match idents.len() {
+                1 => Ok(Expr::Identifier(idents.into_iter().next().unwrap())),
+                0 => Err("unsupported `std.column`: empty identifier".to_string()),
+                _ => Ok(Expr::CompoundIdentifier(idents)),
+            }
+        }
+        "std.literal" => decode_literal(op),
+        "std.binary" => {
+            expect_operands(op, 2)?;
+            let op_text = get_str(op, "op")?;
+            let operator = binary_op_from_text(op_text)
+                .ok_or_else(|| format!("unsupported binary operator `{op_text}`"))?;
+            let left = decode_expr(module, op.operands[0], visiting)?;
+            let right = decode_expr(module, op.operands[1], visiting)?;
+            Ok(Expr::BinaryOp {
+                left: Box::new(left),
+                op: operator,
+                right: Box::new(right),
+            })
+        }
+        "std.unary" => {
+            expect_operands(op, 1)?;
+            let op_text = get_str(op, "op")?;
+            let operator = unary_op_from_text(op_text)
+                .ok_or_else(|| format!("unsupported unary operator `{op_text}`"))?;
+            let inner = decode_expr(module, op.operands[0], visiting)?;
+            Ok(Expr::UnaryOp {
+                op: operator,
+                expr: Box::new(inner),
+            })
+        }
+        "std.cast" => {
+            expect_operands(op, 1)?;
+            let kind_text = get_str(op, "kind")?;
+            let kind = cast_kind_from_text(kind_text)
+                .ok_or_else(|| format!("unsupported cast kind `{kind_text}`"))?;
+            let data_type = decode_data_type(get_str(op, "data_type")?)?;
+            let inner = decode_expr(module, op.operands[0], visiting)?;
+            Ok(Expr::Cast {
+                kind,
+                expr: Box::new(inner),
+                data_type,
+                array: false,
+                format: None,
+            })
+        }
+        "std.function" => decode_function(module, op, visiting),
+        "std.case" => decode_case(module, op, visiting),
+        "std.is_null" => {
+            expect_operands(op, 1)?;
+            let inner = decode_expr(module, op.operands[0], visiting)?;
+            if get_bool(op, "negated")? {
+                Ok(Expr::IsNotNull(Box::new(inner)))
+            } else {
+                Ok(Expr::IsNull(Box::new(inner)))
+            }
+        }
+        "std.in_list" => {
+            if op.operands.is_empty() {
+                return Err("unsupported `std.in_list`: missing expression operand".to_string());
+            }
+            let inner = decode_expr(module, op.operands[0], visiting)?;
+            let mut list = Vec::with_capacity(op.operands.len() - 1);
+            for &item in &op.operands[1..] {
+                list.push(decode_expr(module, item, visiting)?);
+            }
+            Ok(Expr::InList {
+                expr: Box::new(inner),
+                list,
+                negated: get_bool(op, "negated")?,
+            })
+        }
+        "std.between" => {
+            expect_operands(op, 3)?;
+            let inner = decode_expr(module, op.operands[0], visiting)?;
+            let low = decode_expr(module, op.operands[1], visiting)?;
+            let high = decode_expr(module, op.operands[2], visiting)?;
+            Ok(Expr::Between {
+                expr: Box::new(inner),
+                negated: get_bool(op, "negated")?,
+                low: Box::new(low),
+                high: Box::new(high),
+            })
+        }
+        "std.like" => {
+            expect_operands(op, 2)?;
+            let inner = decode_expr(module, op.operands[0], visiting)?;
+            let pattern = decode_expr(module, op.operands[1], visiting)?;
+            let escape_char = get_opt_str(op, "escape")?.map(|text| ValueWithSpan {
+                value: Value::SingleQuotedString(text.to_string()),
+                span: Span::empty(),
+            });
+            Ok(Expr::Like {
+                negated: get_bool(op, "negated")?,
+                any: get_bool(op, "any")?,
+                expr: Box::new(inner),
+                pattern: Box::new(pattern),
+                escape_char,
+            })
+        }
+        "std.nested" => {
+            expect_operands(op, 1)?;
+            let inner = decode_expr(module, op.operands[0], visiting)?;
+            Ok(Expr::Nested(Box::new(inner)))
+        }
+        other => Err(format!(
+            "unsupported expression op `{other}`: expected a P1c-2 expression op or legacy std.expr"
+        )),
+    }
+}
+
+fn decode_literal(op: &Operation) -> Result<Expr, String> {
+    expect_operands(op, 0)?;
+    let kind = get_str(op, "kind")?;
+    let value = match kind {
+        "number" => Value::Number(get_str(op, "value")?.to_string(), get_bool(op, "long")?),
+        "string" => Value::SingleQuotedString(get_str(op, "value")?.to_string()),
+        "bool" => match get_str(op, "value")? {
+            "true" => Value::Boolean(true),
+            "false" => Value::Boolean(false),
+            other => return Err(format!("unsupported bool literal `{other}`")),
+        },
+        "null" => Value::Null,
+        "placeholder" => Value::Placeholder(get_str(op, "value")?.to_string()),
+        other => return Err(format!("unsupported literal kind `{other}`")),
+    };
+    Ok(Expr::Value(ValueWithSpan {
+        value,
+        span: Span::empty(),
+    }))
+}
+
+fn decode_function(
+    module: &Module,
+    op: &Operation,
+    visiting: &mut BTreeSet<ValueId>,
+) -> Result<Expr, String> {
+    let name = ObjectName(
+        decode_ident_parts(op, "name")?
+            .into_iter()
+            .map(ObjectNamePart::Identifier)
+            .collect(),
+    );
+    let args_style = get_str(op, "args_style")?;
+    let args_len = get_len(op, "args_len")?;
+    let mut next_operand = 0usize;
+    let mut args = Vec::with_capacity(args_len);
+    for index in 0..args_len {
+        let kind = get_str(op, &format!("args.{index}.kind"))?;
+        match kind {
+            "expr" => {
+                let value = *op.operands.get(next_operand).ok_or_else(|| {
+                    format!("unsupported `std.function`: missing operand for arg {index}")
+                })?;
+                next_operand += 1;
+                args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(decode_expr(
+                    module, value, visiting,
+                )?)));
+            }
+            "wildcard" => args.push(FunctionArg::Unnamed(FunctionArgExpr::Wildcard)),
+            other => return Err(format!("unsupported function argument kind `{other}`")),
+        }
+    }
+    if next_operand != op.operands.len() {
         return Err(format!(
-            "unsupported expression operand: expected std.expr, got `{}`",
-            op.name
+            "unsupported `std.function`: {} operands but {next_operand} used by args",
+            op.operands.len()
         ));
     }
-    expr_from_text(get_str(op, "text")?)
+    let arguments = match args_style {
+        "none" => {
+            if !args.is_empty() {
+                return Err("unsupported `std.function`: args_style=none with args".to_string());
+            }
+            FunctionArguments::None
+        }
+        "list" => FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses: Vec::new(),
+        }),
+        other => return Err(format!("unsupported function args style `{other}`")),
+    };
+    Ok(Expr::Function(Function {
+        name,
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: arguments,
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    }))
+}
+
+fn decode_case(
+    module: &Module,
+    op: &Operation,
+    visiting: &mut BTreeSet<ValueId>,
+) -> Result<Expr, String> {
+    let has_operand = get_bool(op, "operand")?;
+    let when_count = get_len(op, "when_count")?;
+    let has_else = get_bool(op, "has_else")?;
+    let expected = usize::from(has_operand) + when_count * 2 + usize::from(has_else);
+    if op.operands.len() != expected {
+        return Err(format!(
+            "unsupported `std.case`: {} operands but shape needs {expected}",
+            op.operands.len()
+        ));
+    }
+    let mut operands = op.operands.iter().copied();
+    let operand = if has_operand {
+        Some(Box::new(decode_expr(
+            module,
+            operands.next().expect("shape checked above"),
+            visiting,
+        )?))
+    } else {
+        None
+    };
+    let mut conditions = Vec::with_capacity(when_count);
+    for _ in 0..when_count {
+        let condition = decode_expr(
+            module,
+            operands.next().expect("shape checked above"),
+            visiting,
+        )?;
+        let result = decode_expr(
+            module,
+            operands.next().expect("shape checked above"),
+            visiting,
+        )?;
+        conditions.push(CaseWhen { condition, result });
+    }
+    let else_result = if has_else {
+        Some(Box::new(decode_expr(
+            module,
+            operands.next().expect("shape checked above"),
+            visiting,
+        )?))
+    } else {
+        None
+    };
+    Ok(Expr::Case {
+        // Token attachments only affect formatting; equality ignores them.
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand,
+        conditions,
+        else_result,
+    })
+}
+
+fn decode_ident_parts(op: &Operation, prefix: &str) -> Result<Vec<Ident>, String> {
+    let len = get_len(op, &format!("{prefix}_len"))?;
+    let mut idents = Vec::with_capacity(len);
+    for index in 0..len {
+        let value = get_str(op, &format!("{prefix}.{index}.value"))?;
+        let quote_style = match get_opt_str(op, &format!("{prefix}.{index}.quote"))? {
+            None => None,
+            Some(quote) => {
+                let mut chars = quote.chars();
+                let first = chars.next().ok_or_else(|| {
+                    format!("unsupported empty quote style for `{prefix}.{index}`")
+                })?;
+                if chars.next().is_some() {
+                    return Err(format!(
+                        "unsupported multi-character quote style `{quote}` for `{prefix}.{index}`"
+                    ));
+                }
+                Some(first)
+            }
+        };
+        idents.push(Ident {
+            value: value.to_string(),
+            quote_style,
+            span: Span::empty(),
+        });
+    }
+    Ok(idents)
+}
+
+/// Re-parse a data-type attribute text with the PG dialect profile.
+///
+/// `DataType` has no span-bearing equality to rely on, so the text must parse
+/// back to an equal type; otherwise the operation is rejected (fail-closed).
+fn decode_data_type(text: &str) -> Result<DataType, String> {
+    use sqlparser::parser::Parser;
+
+    let dialect = SqlDialect::Pg.profile().parser();
+    let mut parser = Parser::new(dialect)
+        .try_with_sql(text)
+        .map_err(|err| format!("unsupported cast data type `{text}`: {err}"))?;
+    let data_type = parser
+        .parse_data_type()
+        .map_err(|err| format!("unsupported cast data type `{text}`: {err}"))?;
+    if parser.peek_token().token != Token::EOF {
+        return Err(format!(
+            "unsupported cast data type `{text}`: trailing tokens"
+        ));
+    }
+    if data_type.to_string() != text {
+        return Err(format!(
+            "unsupported cast data type `{text}`: re-renders as `{data_type}`"
+        ));
+    }
+    Ok(data_type)
 }
 
 fn defining_op(module: &Module, value: ValueId) -> Result<(&Operation, u32), String> {
@@ -816,14 +1755,15 @@ fn expect_operands(op: &Operation, count: usize) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Expression text reconstruction
+// Legacy expression text reconstruction (std.expr / aggregate / window attrs)
 // ---------------------------------------------------------------------------
 
 /// Parse an opaque expression text back into `sqlparser::ast::Expr`.
 ///
-/// The display form is re-checked after parsing: if sqlparser would render the
-/// reparsed AST differently, the text is not a lossless representation of the
-/// expression and an explicit `Unsupported` error is returned.
+/// Used only for legacy `std.expr` operands and the still-textual
+/// aggregate/window attributes (TODO P1c-3).  The display form is re-checked
+/// after parsing: if sqlparser would render the reparsed AST differently, the
+/// text is not a lossless representation and an explicit error is returned.
 pub fn expr_from_text(text: &str) -> Result<Expr, String> {
     let sql = format!("SELECT {text}");
     let mut statements = crate::parse_batch(&sql, SqlDialect::Pg).map_err(|e| {
@@ -848,8 +1788,7 @@ pub fn expr_from_text(text: &str) -> Result<Expr, String> {
         ));
     };
     let expr = match select.projection.into_iter().next() {
-        Some(sqlparser::ast::SelectItem::UnnamedExpr(expr))
-        | Some(sqlparser::ast::SelectItem::ExprWithAlias { expr, .. }) => expr,
+        Some(SelectItem::UnnamedExpr(expr)) | Some(SelectItem::ExprWithAlias { expr, .. }) => expr,
         _ => {
             return Err(format!(
                 "unsupported expression `{text}`: no expression projection"

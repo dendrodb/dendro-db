@@ -28,10 +28,15 @@
 // declared `AnyOf<Plan, Rel>` instead of silently accepting either under one
 // name.  P5 collapses this to `Rel`.
 //
-// TODO(P1c-2): the opaque `std.expr` op is replaced by expression SSA ops
-// (const/column/binary/unary/cast/function/case/...).  Do not register those
-// names here before the lowering exists: the registry must not claim ops the
-// bridge cannot build.
+// P1c-2 replaces opaque `std.expr` in the *core* plan positions (filter pred,
+// join on, semi-join key, project exprs, sort keys) with typed expression SSA
+// ops (column/literal/binary/unary/cast/function/case/is_null/in_list/
+// between/like/nested).  `std.expr` stays registered for reading modules
+// produced by P1b; typed lowering never emits it.
+//
+// TODO(P1c-3): `std.aggregate` keys/agg args and `std.window` calls still carry
+// `sqlparser` display text in attributes.  They are intentionally *not* claimed
+// as expression SSA yet.
 
 // ---------------------------------------------------------------------------
 // Constraint declarations (verifier match keys)
@@ -80,7 +85,10 @@ def Std_Join : Std_Op<"std.join", [Pure]> {
 }
 
 def Std_SemiJoin : Std_Op<"std.semi_join", [Pure]> {
-  let arguments = (ins Plan:$input, Plan:$sub, Expr:$key);
+  // P1c-2: the key is a scalar expression; boolean-valued expressions are
+  // accepted because expression typing is structural (a comparison yields
+  // !bool) and the verifier must not reject a legal key shape.
+  let arguments = (ins Plan:$input, Plan:$sub, AnyOf<Expr, Bool>:$key);
   let results = (outs Plan:$result);
   let portability = "internal";
   let assemblyFormat = "$input `,` $sub `,` $key attr-dict `:` type($result)";
@@ -131,17 +139,21 @@ def Std_IterativeScan : Std_Op<"std.iterative_scan", [Pure]> {
 }
 
 def Std_Project : Std_Op<"std.project", [Pure]> {
-  let arguments = (ins Plan:$input);
+  // P1c-2: projected expressions are SSA operands after `input`; output names,
+  // `wildcard` and qualified `prefixes` stay attributes.
+  let arguments = (ins Plan:$input, Variadic<AnyOf<Expr, Bool>>:$exprs);
   let results = (outs Plan:$result);
   let portability = "standard";
-  let assemblyFormat = "$input attr-dict `:` type($result)";
+  let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
 }
 
 def Std_Sort : Std_Op<"std.sort", [Pure]> {
-  let arguments = (ins Plan:$input);
+  // P1c-2: sort keys are SSA operands after `input`; ascending flags are
+  // attributes (`sort_keys.<i>.asc`) parallel to the key operands.
+  let arguments = (ins Plan:$input, Variadic<AnyOf<Expr, Bool>>:$keys);
   let results = (outs Plan:$result);
   let portability = "standard";
-  let assemblyFormat = "$input attr-dict `:` type($result)";
+  let assemblyFormat = "$input `,` $keys attr-dict `:` type($result)";
 }
 
 def Std_Limit : Std_Op<"std.limit", [Pure]> {
@@ -163,13 +175,131 @@ def Std_SetOp : Std_Op<"std.setop", [Pure]> {
 // ---------------------------------------------------------------------------
 
 def Std_Expr : Std_Op<"std.expr", [Pure]> {
-  // Opaque `sqlparser::ast::Expr` display text in the `text` attribute.
-  // Predicates carry !bool, all other expressions !expr.  P1c-2 replaces this
-  // with real expression SSA; until then this is the only expression op.
+  // Legacy P1b compatibility only: opaque `sqlparser::ast::Expr` display text
+  // in the `text` attribute.  P1c-2 lowering never emits this op; `ssa_to_plan`
+  // still reads it so modules produced before the expression SSA landed remain
+  // decodable.  TODO(P1c-3): delete once no P1b modules need reading.
   let arguments = (ins);
   let results = (outs AnyOf<Bool, Expr>:$result);
   let portability = "portable";
   let assemblyFormat = "attr-dict `:` type($result)";
+}
+
+// ---------------------------------------------------------------------------
+// Expression ops (P1c-2)
+//
+// Operands/results are typed SSA values: `!expr` for scalar expressions and
+// `!bool` for predicates.  Every op keeps the information needed to rebuild
+// the exact `sqlparser::ast::Expr` (identifier quote styles, literal kind and
+// text, operator text, cast data type, function name, ...); no op stores the
+// display text of a whole subexpression.
+// ---------------------------------------------------------------------------
+
+def Std_Column : Std_Op<"std.column", [Pure]> {
+  // `Identifier` / `CompoundIdentifier`.  Attributes:
+  //   part.len, part.<i>.value, part.<i>.quote (optional)
+  let arguments = (ins);
+  let results = (outs AnyOf<Expr, Bool>:$result);
+  let portability = "standard";
+  let assemblyFormat = "attr-dict `:` type($result)";
+}
+
+def Std_Literal : Std_Op<"std.literal", [Pure]> {
+  // Number/String/Boolean/Null/Placeholder.  Attributes:
+  //   kind = number|string|bool|null|placeholder, value, long (number only)
+  let arguments = (ins);
+  let results = (outs AnyOf<Expr, Bool>:$result);
+  let portability = "standard";
+  let assemblyFormat = "attr-dict `:` type($result)";
+}
+
+def Std_Binary : Std_Op<"std.binary", [Pure]> {
+  // Attributes: op = "+" | "-" | "*" | "/" | "%" | "||" | ">" | ">=" | "<" |
+  // "<=" | "=" | "<>" | "AND" | "OR".
+  let arguments = (ins AnyOf<Expr, Bool>:$lhs, AnyOf<Expr, Bool>:$rhs);
+  let results = (outs AnyOf<Expr, Bool>:$result);
+  let portability = "standard";
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($result)";
+}
+
+def Std_Unary : Std_Op<"std.unary", [Pure]> {
+  // Attributes: op = "NOT" | "+" | "-".
+  let arguments = (ins AnyOf<Expr, Bool>:$expr);
+  let results = (outs AnyOf<Expr, Bool>:$result);
+  let portability = "standard";
+  let assemblyFormat = "$expr attr-dict `:` type($result)";
+}
+
+def Std_Cast : Std_Op<"std.cast", [Pure]> {
+  // Attributes: kind = cast|try_cast|safe_cast|double_colon, data_type = the
+  // dialect data-type text (e.g. "VARCHAR(10)").  Re-parsed fail-closed when
+  // rebuilding the AST.
+  let arguments = (ins AnyOf<Expr, Bool>:$expr);
+  let results = (outs AnyOf<Expr, Bool>:$result);
+  let portability = "standard";
+  let assemblyFormat = "$expr attr-dict `:` type($result)";
+}
+
+def Std_Function : Std_Op<"std.function", [Pure]> {
+  // Attributes: name parts (name.len/name.<i>.value/quote), args_style =
+  // none|list, args_len, args.<i>.kind = expr|wildcard.
+  let arguments = (ins Variadic<AnyOf<Expr, Bool>>:$args);
+  let results = (outs AnyOf<Expr, Bool>:$result);
+  let portability = "standard";
+  let assemblyFormat = "$args attr-dict `:` type($result)";
+}
+
+def Std_Case : Std_Op<"std.case", [Pure]> {
+  // Operand order: [operand?] (condition, result)* [else?].  Attributes:
+  //   operand = bool, when_count = int, has_else = bool
+  let arguments = (ins Variadic<AnyOf<Expr, Bool>>:$operands);
+  let results = (outs AnyOf<Expr, Bool>:$result);
+  let portability = "standard";
+  let assemblyFormat = "$operands attr-dict `:` type($result)";
+}
+
+def Std_IsNull : Std_Op<"std.is_null", [Pure]> {
+  // `expr IS [NOT] NULL`; attribute negated = bool.  True/False/Unknown
+  // variants are unsupported (explicit error in lowering).
+  let arguments = (ins AnyOf<Expr, Bool>:$expr);
+  let results = (outs Bool:$result);
+  let portability = "standard";
+  let assemblyFormat = "$expr attr-dict `:` type($result)";
+}
+
+def Std_InList : Std_Op<"std.in_list", [Pure]> {
+  // `expr [NOT] IN (list...)`; attribute negated = bool.  InSubquery/InUnnest
+  // are unsupported in P1c-2.
+  let arguments = (ins AnyOf<Expr, Bool>:$expr, Variadic<AnyOf<Expr, Bool>>:$list);
+  let results = (outs Bool:$result);
+  let portability = "standard";
+  let assemblyFormat = "$expr `,` $list attr-dict `:` type($result)";
+}
+
+def Std_Between : Std_Op<"std.between", [Pure]> {
+  // `expr [NOT] BETWEEN low AND high`; attribute negated = bool.
+  let arguments = (ins AnyOf<Expr, Bool>:$expr, AnyOf<Expr, Bool>:$low, AnyOf<Expr, Bool>:$high);
+  let results = (outs Bool:$result);
+  let portability = "standard";
+  let assemblyFormat = "$expr `,` $low `,` $high attr-dict `:` type($result)";
+}
+
+def Std_Like : Std_Op<"std.like", [Pure]> {
+  // `expr [NOT] LIKE pattern [ESCAPE 'c']`; attributes negated/any = bool and
+  // escape = the single-quoted escape character content (optional).
+  // ILike/SimilarTo/RLike are unsupported in P1c-2.
+  let arguments = (ins AnyOf<Expr, Bool>:$expr, AnyOf<Expr, Bool>:$pattern);
+  let results = (outs Bool:$result);
+  let portability = "standard";
+  let assemblyFormat = "$expr `,` $pattern attr-dict `:` type($result)";
+}
+
+def Std_Nested : Std_Op<"std.nested", [Pure]> {
+  // Parenthesized expression `(expr)`; preserves the `Expr::Nested` node.
+  let arguments = (ins AnyOf<Expr, Bool>:$expr);
+  let results = (outs AnyOf<Expr, Bool>:$result);
+  let portability = "standard";
+  let assemblyFormat = "$expr attr-dict `:` type($result)";
 }
 
 def Std_Const : Std_Op<"std.const", [Pure]> {
