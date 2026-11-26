@@ -53,6 +53,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dendro_ir::{Attr, BlockId, Module, OpId, Operation, Pass, Type, ValueDef, ValueId};
+use sqlparser::ast::Expr;
+
+use crate::ssa_bridge::expr_from_ssa;
 
 const FILTER_OP: &str = "std.filter";
 const BINARY_OP: &str = "std.binary";
@@ -74,6 +77,8 @@ const AGGREGATE_OP: &str = "std.aggregate";
 const SSA_EXPR_LAYOUT: &str = "ssa";
 /// Type of a non-boolean scalar expression value (`!expr`).
 const EXPR_TYPE: &str = "expr";
+/// Type of a relational plan value (`!plan`).
+const PLAN_TYPE: &str = "plan";
 
 /// SSA pass that reorders conjuncts inside every `std.filter`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1364,5 +1369,593 @@ fn set_operand(
         .and_then(|op| op.operands.get_mut(index))
         .ok_or_else(|| format!("op {} operand slot {index} is out of range", op_id.0))?;
     *operand = value;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P2d: join filter pushdown
+// ---------------------------------------------------------------------------
+
+/// SSA pass that pushes single-factor conjuncts from `Filter{Join}` onto the
+/// matching scans, mirroring [`crate::plan::rewrite_pushdown`].
+///
+/// The pass keeps the legacy decision structure exactly:
+///
+/// - only a `std.filter` whose current input is directly defined by a
+///   `std.join` is considered (processing filters in block order reproduces the
+///   legacy post-order walk, including an outer filter becoming direct after an
+///   inner filter is fully pushed);
+/// - factor keys come from the join subtree with `Plan::scan_keys` semantics
+///   (alias verbatim, otherwise the lowercased short table name);
+/// - a conjunct is pushed only when every column reference is qualified with
+///   the same factor key;
+/// - on a `LEFT` join, conjuncts targeting the right factor are also kept as a
+///   residual predicate on top of the join (the pushed copy is only a
+///   pre-filter);
+/// - fully pushed filters become the join value in place; otherwise the
+///   residual is rebuilt as a left-associative `AND` and the filter stays.
+///
+/// Newly built filters/joins/`AND` spines are inserted immediately before the
+/// rewritten filter, so every new value dominates its uses under the verifier's
+/// intra-block rule.  Original join/filter ops may remain as dead code.  Within
+/// one processed join subtree a shared DAG node is hoisted at most once
+/// (memoized), so a shared scan never accumulates duplicate pushed filters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PushdownPass;
+
+impl PushdownPass {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Run the pass and return the same `(factor key, conjuncts)` report as the
+    /// legacy [`crate::plan::rewrite_pushdown`].  [`Pass::run`] ignores it.
+    pub fn run_with_report(
+        &mut self,
+        module: &mut Module,
+    ) -> Result<Vec<(String, Vec<Expr>)>, String> {
+        pushdown_with_report(module)
+    }
+}
+
+impl Pass for PushdownPass {
+    fn name(&self) -> &str {
+        "std.pushdown"
+    }
+
+    fn run(&mut self, module: &mut Module) -> Result<(), String> {
+        pushdown_with_report(module).map(|_| ())
+    }
+}
+
+/// Push join filters down in every block and return the legacy report shape.
+pub fn pushdown_with_report(module: &mut Module) -> Result<Vec<(String, Vec<Expr>)>, String> {
+    let mut filters = Vec::new();
+    for (block_index, block) in module.blocks.iter().enumerate() {
+        for &op_id in &block.ops {
+            let op = module
+                .ops
+                .get(op_id.0 as usize)
+                .ok_or_else(|| format!("block {block_index}: op {} is out of range", op_id.0))?;
+            if op.name == FILTER_OP {
+                filters.push((BlockId(block_index as u32), op_id));
+            }
+        }
+    }
+
+    let mut report = Vec::new();
+    for (block, filter) in filters {
+        let still_filter = module
+            .ops
+            .get(filter.0 as usize)
+            .is_some_and(|op| op.name == FILTER_OP);
+        if !still_filter {
+            continue;
+        }
+        let mut rewriter = PushdownRewriter {
+            module,
+            block,
+            new_ops: Vec::new(),
+            memo: BTreeMap::new(),
+            visiting: BTreeSet::new(),
+        };
+        rewriter.process_filter(filter, &mut report)?;
+    }
+    Ok(report)
+}
+
+/// Snapshot of an op's mutable fields, taken so recursion can borrow the module
+/// mutably without holding an arena reference.
+struct OpSnapshot {
+    name: String,
+    operands: Vec<ValueId>,
+    attrs: BTreeMap<String, Attr>,
+}
+
+struct PushdownRewriter<'a> {
+    module: &'a mut Module,
+    block: BlockId,
+    new_ops: Vec<OpId>,
+    memo: BTreeMap<ValueId, Option<ValueId>>,
+    visiting: BTreeSet<ValueId>,
+}
+
+impl PushdownRewriter<'_> {
+    fn process_filter(
+        &mut self,
+        filter: OpId,
+        report: &mut Vec<(String, Vec<Expr>)>,
+    ) -> Result<(), String> {
+        let filter_snap = self.snapshot_op(filter)?;
+        if filter_snap.name != FILTER_OP {
+            return Ok(());
+        }
+        if filter_snap.operands.len() != 2 {
+            return Err(format!(
+                "`{FILTER_OP}` op {} has {} operands; expected 2 (input, predicate)",
+                filter.0,
+                filter_snap.operands.len()
+            ));
+        }
+        let input = filter_snap.operands[0];
+        let predicate = filter_snap.operands[1];
+
+        // Only a filter whose *current* input is a join qualifies.  After an
+        // inner fully pushed filter is rewritten to a join in place, an outer
+        // filter on the same value becomes direct and is processed later,
+        // exactly like the legacy post-order walk.
+        let Some(join_id) = self.defining_op_id(input)? else {
+            return Ok(());
+        };
+        let join = self.snapshot_op(join_id)?;
+        if join.name != JOIN_OP {
+            return Ok(());
+        }
+        require_arity(&join.name, &join.operands, 3)?;
+
+        let keys = collect_plan_keys(self.module, input)?;
+        if keys.len() < 2 {
+            // Same guard as the legacy chain: a single-factor "join" has no
+            // valid pushdown target.
+            return Ok(());
+        }
+        let left = join.operands[0];
+        let right = join.operands[1];
+        let on = join.operands[2];
+        let right_keys = collect_plan_keys(self.module, right)?;
+        let kind = attr_str(&join.attrs, "kind", &join.name)?;
+        let keep_right = kind == "left";
+
+        let mut conjuncts = Vec::new();
+        split_conjuncts(self.module, predicate, &mut conjuncts, &mut BTreeSet::new())?;
+
+        let mut residual: Vec<ValueId> = Vec::new();
+        let mut pushed: Vec<(String, Vec<ValueId>)> = Vec::new();
+        for conjunct in conjuncts {
+            match conjunct_target(self.module, conjunct, &keys)? {
+                Some(key) => {
+                    if keep_right && right_keys.contains(&key) {
+                        // LEFT join: the right-side predicate must still run
+                        // after the join to reject NULL-extended rows; the
+                        // pushed filter is only a pre-filter.
+                        residual.push(conjunct);
+                    }
+                    match pushed.iter_mut().find(|(existing, _)| *existing == key) {
+                        Some(slot) => slot.1.push(conjunct),
+                        None => pushed.push((key, vec![conjunct])),
+                    }
+                }
+                None => residual.push(conjunct),
+            }
+        }
+        if pushed.is_empty() {
+            return Ok(());
+        }
+
+        // Preserve the legacy report order: one entry per key in first-seen
+        // conjunct order, conjuncts in original order.
+        let report_entries = {
+            let module: &Module = self.module;
+            pushed
+                .iter()
+                .map(|(key, values)| {
+                    let exprs = values
+                        .iter()
+                        .map(|&value| expr_from_ssa(module, value, true))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    Ok((key.clone(), exprs))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        };
+
+        let new_left = self.hoist(left, &pushed)?;
+        let new_right = self.hoist(right, &pushed)?;
+        let join_changed = new_left.is_some() || new_right.is_some();
+        let new_left = new_left.unwrap_or(left);
+        let new_right = new_right.unwrap_or(right);
+
+        let residual_value = if residual.is_empty() {
+            None
+        } else {
+            Some(self.build_and(&residual)?)
+        };
+
+        match residual_value {
+            None => {
+                // Full pushdown: the filter value becomes the join value in
+                // place.  The original join stays behind as dead code; all
+                // existing uses of `filter` now decode as the join.
+                let op = self
+                    .module
+                    .ops
+                    .get_mut(filter.0 as usize)
+                    .ok_or_else(|| format!("`{FILTER_OP}` op {} is out of range", filter.0))?;
+                op.name = JOIN_OP.to_string();
+                op.operands = vec![new_left, new_right, on];
+                op.attrs = join.attrs.clone();
+            }
+            Some(residual) => {
+                let new_join = if join_changed {
+                    Some(self.add_join(new_left, new_right, on, join.attrs.clone())?)
+                } else {
+                    None
+                };
+                let op = self
+                    .module
+                    .ops
+                    .get_mut(filter.0 as usize)
+                    .ok_or_else(|| format!("`{FILTER_OP}` op {} is out of range", filter.0))?;
+                op.operands[0] = new_join.unwrap_or(input);
+                op.operands[1] = residual;
+            }
+        }
+
+        self.flush_before(filter)?;
+        report.extend(report_entries);
+        Ok(())
+    }
+
+    /// Clone the reachable join/filter spine and wrap matching scans, exactly
+    /// like `hoist_filters` (which traverses only `Join`, `Filter` and `Scan`).
+    /// Returns `Some(new value)` when this subtree changed.
+    fn hoist(
+        &mut self,
+        value: ValueId,
+        pushed: &[(String, Vec<ValueId>)],
+    ) -> Result<Option<ValueId>, String> {
+        if let Some(cached) = self.memo.get(&value) {
+            return Ok(*cached);
+        }
+        if !self.visiting.insert(value) {
+            return Err(format!(
+                "cycle while hoisting pushdown at value %{}",
+                value.0
+            ));
+        }
+        let result = self.hoist_inner(value, pushed);
+        self.visiting.remove(&value);
+        let result = result?;
+        self.memo.insert(value, result);
+        Ok(result)
+    }
+
+    fn hoist_inner(
+        &mut self,
+        value: ValueId,
+        pushed: &[(String, Vec<ValueId>)],
+    ) -> Result<Option<ValueId>, String> {
+        let Some(snapshot) = self.snapshot_value(value)? else {
+            return Ok(None);
+        };
+        match snapshot.name.as_str() {
+            SCAN_OP => {
+                let key = scan_key(&snapshot.attrs)?;
+                let Some((_, conjuncts)) = pushed.iter().find(|(candidate, _)| *candidate == key)
+                else {
+                    return Ok(None);
+                };
+                let predicate = self.build_and(conjuncts)?;
+                Ok(Some(self.add_filter(value, predicate, BTreeMap::new())?))
+            }
+            FILTER_OP => {
+                require_arity(&snapshot.name, &snapshot.operands, 2)?;
+                let Some(new_input) = self.hoist(snapshot.operands[0], pushed)? else {
+                    return Ok(None);
+                };
+                Ok(Some(self.add_filter(
+                    new_input,
+                    snapshot.operands[1],
+                    snapshot.attrs.clone(),
+                )?))
+            }
+            JOIN_OP => {
+                require_arity(&snapshot.name, &snapshot.operands, 3)?;
+                let new_left = self.hoist(snapshot.operands[0], pushed)?;
+                let new_right = self.hoist(snapshot.operands[1], pushed)?;
+                if new_left.is_none() && new_right.is_none() {
+                    return Ok(None);
+                }
+                let left = new_left.unwrap_or(snapshot.operands[0]);
+                let right = new_right.unwrap_or(snapshot.operands[1]);
+                Ok(Some(self.add_join(
+                    left,
+                    right,
+                    snapshot.operands[2],
+                    snapshot.attrs.clone(),
+                )?))
+            }
+            // Matches `hoist_filters`: every other plan shape is opaque.
+            _ => Ok(None),
+        }
+    }
+
+    /// Build a left-associative `AND` chain; a single value is returned as-is
+    /// (the SSA equivalent of `optimize::and_all`).
+    fn build_and(&mut self, values: &[ValueId]) -> Result<ValueId, String> {
+        let Some((&first, rest)) = values.split_first() else {
+            return Err("cannot build an empty `AND` chain".to_string());
+        };
+        let mut acc = first;
+        for &value in rest {
+            let (op_id, result) = add_binary(self.module, self.block, acc, AND, value)?;
+            self.new_ops.push(op_id);
+            acc = result;
+        }
+        Ok(acc)
+    }
+
+    fn add_filter(
+        &mut self,
+        input: ValueId,
+        predicate: ValueId,
+        attrs: BTreeMap<String, Attr>,
+    ) -> Result<ValueId, String> {
+        let (op_id, results) = self.module.add_op(
+            self.block,
+            FILTER_OP,
+            vec![input, predicate],
+            vec![Type::Other(PLAN_TYPE.to_string())],
+            attrs,
+            Vec::new(),
+        );
+        let value = single_result(op_id, results)?;
+        self.new_ops.push(op_id);
+        Ok(value)
+    }
+
+    fn add_join(
+        &mut self,
+        left: ValueId,
+        right: ValueId,
+        on: ValueId,
+        attrs: BTreeMap<String, Attr>,
+    ) -> Result<ValueId, String> {
+        let (op_id, results) = self.module.add_op(
+            self.block,
+            JOIN_OP,
+            vec![left, right, on],
+            vec![Type::Other(PLAN_TYPE.to_string())],
+            attrs,
+            Vec::new(),
+        );
+        let value = single_result(op_id, results)?;
+        self.new_ops.push(op_id);
+        Ok(value)
+    }
+
+    fn flush_before(&mut self, target: OpId) -> Result<(), String> {
+        if self.new_ops.is_empty() {
+            return Ok(());
+        }
+        insert_ops_before(self.module, self.block, target, &self.new_ops)?;
+        self.new_ops.clear();
+        Ok(())
+    }
+
+    fn snapshot_value(&self, value: ValueId) -> Result<Option<OpSnapshot>, String> {
+        let Some(op_id) = self.defining_op_id(value)? else {
+            return Ok(None);
+        };
+        self.snapshot_op(op_id).map(Some)
+    }
+
+    fn snapshot_op(&self, op_id: OpId) -> Result<OpSnapshot, String> {
+        let op = self
+            .module
+            .ops
+            .get(op_id.0 as usize)
+            .ok_or_else(|| format!("op {} is out of range", op_id.0))?;
+        Ok(OpSnapshot {
+            name: op.name.clone(),
+            operands: op.operands.clone(),
+            attrs: op.attrs.clone(),
+        })
+    }
+
+    fn defining_op_id(&self, value: ValueId) -> Result<Option<OpId>, String> {
+        defining_op_id(self.module, value)
+    }
+}
+
+fn require_arity(name: &str, operands: &[ValueId], count: usize) -> Result<(), String> {
+    if operands.len() == count {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{name}` op has {} operands; expected {count}",
+            operands.len()
+        ))
+    }
+}
+
+fn attr_str(attrs: &BTreeMap<String, Attr>, key: &str, op_name: &str) -> Result<String, String> {
+    match attrs.get(key) {
+        Some(Attr::Str(value)) => Ok(value.clone()),
+        Some(other) => Err(format!(
+            "`{op_name}` op has a non-string `{key}` attribute: {other:?}"
+        )),
+        None => Err(format!("`{op_name}` op is missing the `{key}` attribute")),
+    }
+}
+
+/// Factor key of a `std.scan`: alias verbatim (as `Plan::scan_keys` does),
+/// otherwise the table short name lowercased.
+fn scan_key(attrs: &BTreeMap<String, Attr>) -> Result<String, String> {
+    if let Some(alias) = attrs.get("alias") {
+        return match alias {
+            Attr::Str(alias) => Ok(alias.clone()),
+            other => Err(format!(
+                "`{SCAN_OP}` op has a non-string `alias` attribute: {other:?}"
+            )),
+        };
+    }
+    match attrs.get("table") {
+        Some(Attr::Str(table)) => Ok(table.to_ascii_lowercase()),
+        Some(other) => Err(format!(
+            "`{SCAN_OP}` op has a non-string `table` attribute: {other:?}"
+        )),
+        None => Err(format!("`{SCAN_OP}` op is missing the `table` attribute")),
+    }
+}
+
+/// Collect the plan-subtree factor keys in the same order as
+/// `Plan::scan_keys`: scans, subquery keys, and recursively project/filter/join/
+/// CTE/etc. inputs.  Expression operands are never traversed.
+fn collect_plan_keys(module: &Module, root: ValueId) -> Result<Vec<String>, String> {
+    let mut keys = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    collect_plan_keys_inner(module, root, &mut keys, &mut seen, &mut visiting)?;
+    Ok(keys)
+}
+
+fn collect_plan_keys_inner(
+    module: &Module,
+    value: ValueId,
+    keys: &mut Vec<String>,
+    seen: &mut BTreeSet<ValueId>,
+    visiting: &mut BTreeSet<ValueId>,
+) -> Result<(), String> {
+    if seen.contains(&value) {
+        return Ok(());
+    }
+    if !visiting.insert(value) {
+        return Err(format!(
+            "cycle while collecting plan factor keys at value %{}",
+            value.0
+        ));
+    }
+    let result: Result<(), String> = (|| {
+        let Some(op) = defining_op(module, value)? else {
+            return Ok(());
+        };
+        match op.name.as_str() {
+            "std.values" => {}
+            SCAN_OP => {
+                let key = scan_key(&op.attrs)?;
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            FILTER_OP | AGGREGATE_OP | PROJECT_OP | SORT_OP | "std.limit" | "std.distinct"
+            | "std.window" => {
+                collect_plan_keys_inner(module, operand(op, 0)?, keys, seen, visiting)?;
+            }
+            "std.cte" | "std.iterative_scan" => {
+                collect_plan_keys_inner(module, operand(op, 0)?, keys, seen, visiting)?;
+                collect_plan_keys_inner(module, operand(op, 1)?, keys, seen, visiting)?;
+            }
+            "std.subquery_scan" => {
+                let key = attr_str(&op.attrs, "key", &op.name)?;
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+                collect_plan_keys_inner(module, operand(op, 0)?, keys, seen, visiting)?;
+            }
+            SEMI_JOIN_OP | JOIN_OP | "std.setop" => {
+                collect_plan_keys_inner(module, operand(op, 0)?, keys, seen, visiting)?;
+                collect_plan_keys_inner(module, operand(op, 1)?, keys, seen, visiting)?;
+            }
+            other => {
+                return Err(format!(
+                    "`{other}` op is not a plan node; cannot collect factor keys"
+                ));
+            }
+        }
+        Ok(())
+    })();
+    visiting.remove(&value);
+    result?;
+    seen.insert(value);
+    Ok(())
+}
+
+/// SSA equivalent of `optimize::conjunct_target`: every column reference must
+/// be qualified and share one prefix present in `factor_keys`.
+fn conjunct_target(
+    module: &Module,
+    conjunct: ValueId,
+    factor_keys: &[String],
+) -> Result<Option<String>, String> {
+    let mut columns = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    collect_columns(module, conjunct, &mut columns, &mut seen, &mut visiting)?;
+
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let mut target: Option<String> = None;
+    for column in columns {
+        let Some((prefix, _column)) = column.split_once('.') else {
+            return Ok(None);
+        };
+        if !factor_keys.iter().any(|key| key == prefix) {
+            return Ok(None);
+        }
+        match &target {
+            None => target = Some(prefix.to_string()),
+            Some(existing) if existing == prefix => {}
+            Some(_) => return Ok(None),
+        }
+    }
+    Ok(target)
+}
+
+/// Collect every `std.column` path in expression pre-order.  Subqueries are not
+/// representable in the P1c-2 typed expression subset, so this matches the
+/// legacy visitor's "own scope only" behavior.
+fn collect_columns(
+    module: &Module,
+    value: ValueId,
+    columns: &mut Vec<String>,
+    seen: &mut BTreeSet<ValueId>,
+    visiting: &mut BTreeSet<ValueId>,
+) -> Result<(), String> {
+    if seen.contains(&value) {
+        return Ok(());
+    }
+    if !visiting.insert(value) {
+        return Err(format!(
+            "cycle while collecting expression columns at value %{}",
+            value.0
+        ));
+    }
+    let result: Result<(), String> = (|| {
+        let Some(op) = defining_op(module, value)? else {
+            return Ok(());
+        };
+        if op.name == COLUMN_OP {
+            columns.push(column_path(op)?);
+            return Ok(());
+        }
+        for &operand_value in &op.operands {
+            collect_columns(module, operand_value, columns, seen, visiting)?;
+        }
+        Ok(())
+    })();
+    visiting.remove(&value);
+    result?;
+    seen.insert(value);
     Ok(())
 }

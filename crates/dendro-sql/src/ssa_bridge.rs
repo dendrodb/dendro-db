@@ -87,6 +87,15 @@ pub fn plan_to_ssa(plan: &Plan) -> Result<(Module, ValueId), String> {
     Ok((module, root))
 }
 
+/// Decode one typed scalar expression value back to the legacy AST.
+///
+/// This is the single-value counterpart of [`ssa_to_plan`], used by the SSA
+/// rewrite passes when they must report the same `(key, conjuncts)` contract as
+/// the legacy `Plan` chains.  `predicate` enforces the `!bool` type when set.
+pub fn expr_from_ssa(module: &Module, value: ValueId, predicate: bool) -> Result<Expr, String> {
+    decode_expr_operand(module, value, predicate)
+}
+
 /// Rebuild a plan tree from the value `root` in `module`.
 ///
 /// This is intentionally strict: unknown ops/attributes, malformed typed
