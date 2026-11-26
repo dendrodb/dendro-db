@@ -9,6 +9,7 @@
 pub mod model;
 pub mod ops;
 mod ops_gen;
+pub mod pass;
 pub mod text;
 pub mod verify;
 
@@ -17,6 +18,7 @@ pub use model::{
     RelType, Span, Type, Value, ValueDef, ValueId,
 };
 pub use ops::{lookup_op, ops, Constraint, OpInfo, Port, Portability, Trait};
+pub use pass::{Pass, PassManager, PassManagerError};
 pub use verify::{verify, VerifyError};
 
 /// Convenience type used by builders/parsers; not a stable wire format.
