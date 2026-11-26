@@ -5,6 +5,19 @@
 > Rust（表数据 + 栈机器 + 动作分派 + 上游节点镜像 AST），不走中间通用语法树态。
 > （已否决：剥 C 动作出通用产生式树、语义事后 lowering 的中间态方案。）
 
+## 上游语法文件获取（只抓需要的文件）
+
+版本锁定与文件清单在 `grammar/upstreams.tsv`；详细困难/升级流程见
+[UPSTREAM-GRAMMAR.md](UPSTREAM-GRAMMAR.md)。
+
+```bash
+# 校验本地与锁定 tag（SQLite 3.50.4 / PG REL_16_16）
+crates/dendro-parse/scripts/fetch-grammar.sh --check sqlite pg
+# 抓取/更新（默认 core；AST 阶段用 --stage ast）
+crates/dendro-parse/scripts/fetch-grammar.sh pg
+crates/dendro-parse/scripts/fetch-grammar.sh --stage ast pg
+```
+
 ## 再生成命令（regen）
 
 ```bash
@@ -18,8 +31,8 @@ cargo run -p dendro-parse --bin regen -- sqlite
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | P0 SQLite 全链路 | ✅ 完成（2026-11-26） | parse.y@3.50.4 + tokenize.c 直译；验收全绿 |
-| P1 PG | 🚧 奠基已提交 | grammar/pg/ 三件套入库；bison 3.8.2 直通 gram.y 验证：519 终端 / 3285 规则 / 6223 状态 / 0 冲突，yytname/yydefact/yydefgoto/yypact/yypgoto/yytable/yycheck/yyr1/yyr2 全套可提取 |
-| P2 MySQL | ⬜ 未开始 | sql_yacc.yy 走 bison 提取；按可解析语句覆盖率列已支持/未支持清单 |
+| P1 PG | 🚧 奠基已提交 | grammar/pg/ 三件套入库（现锁定 REL_16_16）；bison 3.8.2 直通 gram.y 验证：519 终端 / 3285 规则 / 6223 状态 / 0 冲突，yytname/yydefact/yydefgoto/yypact/yypgoto/yytable/yycheck/yyr1/yyr2 全套可提取 |
+| P2 MySQL | ⬜ 未开始 | sql_yacc.yy @ mysql-8.0.46 走 bison 提取（`%expect 63`，非 0 冲突）；按可解析语句覆盖率列已支持/未支持清单 |
 
 ## P0（SQLite 3.50.4）——已完成
 
@@ -76,8 +89,9 @@ EXPLAIN。
 
 ## P1 入口（续作指引）
 
-1. ✅ 已完成：grammar/pg/ 三件套入库（gram.y/scan.l/kwlist.h @ REL_16_STABLE）；
-   bison 3.8.2 直通验证（519 终端 / 3285 规则 / 6223 状态 / 0 冲突）。
+1. ✅ 已完成：grammar/pg/ 三件套入库（入库时 @ REL_16_STABLE，现锁定
+   REL_16_16，逐文件哈希已核）；bison 3.8.2 直通验证
+   （519 终端 / 3285 规则 / 6223 状态 / 0 冲突）。
 2. regen 增加 `pg` 子流程：bison 直接跑 gram.y → 从 gram.tab.c 提取
    yytname/yydefact/yydefgoto/yypact/yypgoto/yytable/yycheck/yyr1/yyr2 +
    `#define YYNTOKENS/YYNRULES/YYNSTATES/YYERROR_ACTION/YYACCEPT_ACTION/
@@ -94,7 +108,9 @@ EXPLAIN。
 
 ## P2 入口
 
-- grammar/mysql/ 下载 sql_yacc.yy（8.0）、sql_lex.h（关键字）；
+- grammar/mysql/ 用 `scripts/fetch-grammar.sh mysql` 下载（锁定 mysql-8.0.46：
+  sql_yacc.yy / sql_lex.h / sql_lex.cc / lex.h）；注意 `%expect 63`、
+  mid-rule action 的 `$@n` 规则、手写词法器与 GPLv2 许可证边界；
 - bison 提取（sql_yacc.yy 即 bison 语法）；词法器移植 sql_lex.cc；
 - MySQL 侧缺口形态 golden：SHOW VARIABLES LIKE、SET @a:=1、CAST … CHARACTER SET；
 - 语料：官方文档示例语句清单 + 逐构造覆盖率账本（本文件更新），不许假装完成。

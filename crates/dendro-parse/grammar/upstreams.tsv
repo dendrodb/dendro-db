@@ -1,0 +1,36 @@
+# 上游语法文件锁定表（fetch-grammar.sh 的唯一数据源）
+#
+# 格式（TAB 分隔）：
+#   dialect  ref  repo  stage  upstream_path  local_name
+#
+# ref    = 不可变 tag（不要写分支；PG 的 REL_16_STABLE 会漂移）
+# stage  = core（当前建表/词法所需）| ast（AST/动作直译阶段所需）
+# 只列真正需要的文件；禁止改成下载整包 tarball。
+#
+# 升级版本：改对应 dialect 所有行的 ref，然后
+#   scripts/fetch-grammar.sh <dialect>
+#   cargo run -p dendro-parse --bin regen -- <dialect>
+#
+# 当前事实（2026-11-26 校验）：SQLite 与 PG 本地文件哈希与下列 ref 完全一致。
+
+sqlite	version-3.50.4	sqlite/sqlite	core	src/parse.y	parse.y
+sqlite	version-3.50.4	sqlite/sqlite	core	src/tokenize.c	tokenize.c
+sqlite	version-3.50.4	sqlite/sqlite	core	tool/mkkeywordhash.c	mkkeywordhash.c
+sqlite	version-3.50.4	sqlite/sqlite	core	tool/lemon.c	lemon.c
+sqlite	version-3.50.4	sqlite/sqlite	core	tool/lempar.c	lempar.c
+
+pg	REL_16_16	postgres/postgres	core	src/backend/parser/gram.y	gram.y
+pg	REL_16_16	postgres/postgres	core	src/backend/parser/scan.l	scan.l
+pg	REL_16_16	postgres/postgres	core	src/include/parser/kwlist.h	kwlist.h
+pg	REL_16_16	postgres/postgres	ast	src/include/nodes/parsenodes.h	parsenodes.h
+pg	REL_16_16	postgres/postgres	ast	src/include/nodes/primnodes.h	primnodes.h
+pg	REL_16_16	postgres/postgres	ast	src/include/nodes/nodes.h	nodes.h
+pg	REL_16_16	postgres/postgres	ast	src/include/nodes/makefuncs.h	makefuncs.h
+pg	REL_16_16	postgres/postgres	ast	src/backend/parser/gramparse.h	gramparse.h
+
+mysql	mysql-8.0.46	mysql/mysql-server	core	sql/sql_yacc.yy	sql_yacc.yy
+mysql	mysql-8.0.46	mysql/mysql-server	core	sql/sql_lex.h	sql_lex.h
+mysql	mysql-8.0.46	mysql/mysql-server	core	sql/sql_lex.cc	sql_lex.cc
+mysql	mysql-8.0.46	mysql/mysql-server	core	sql/lex.h	lex.h
+mysql	mysql-8.0.46	mysql/mysql-server	ast	sql/parse_tree_nodes.h	parse_tree_nodes.h
+mysql	mysql-8.0.46	mysql/mysql-server	ast	sql/parse_tree_node_base.h	parse_tree_node_base.h
