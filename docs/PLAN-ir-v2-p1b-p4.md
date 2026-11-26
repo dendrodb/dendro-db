@@ -17,13 +17,27 @@
 - 不改 `Plan` 公共 API/行为；不迁移重写链；`cargo test -p dendro-sql` 全绿。
 - 交付：`ssa_bridge.rs`、roundtrip 测试、提交（中文 conventional commit）。
 
-## P1c：表达式 SSA
+## P1c：定义驱动的 std Op + 表达式 SSA
 
-- 定义 `std` 表达式 Op（const/column/binary/unary/cast/function/case/…），覆盖现有
+分两步，避免把“定义生成器”和“表达式 lowering”混在一个大提交里。
+
+### P1c-1：Op/Type 定义文件 + regen-ops
+
+- 按 `docs/DESIGN-ir-op-defs.md`：`crates/dendro-ir/ops/std.td`（受限 TableGen-like DSL）
+  + `cargo run -p dendro-ir --bin regen-ops` → `src/ops_gen.rs`（OpInfo/端口/trait/
+  portability/source_hash），生成物提交。
+- 先登记 P1b 用到的全部 `std.*` Op，以及 P1c-2 需要的表达式 Op 名；
+  verifier 用注册表拒绝未知 Op/arity 不符；保留 `assemblyFormat` 字段但暂不生成 parser。
+- 不改 P1b 行为；测试生成器确定性、未注册 Op 拒绝、P1b 现有 17 测试全绿。
+- 交付：`ops/std.td`、`regen_ops` bin、`ops_gen.rs`、测试/提交。
+
+### P1c-2：表达式 SSA
+
+- 定义/生成 `std` 表达式 Op（const/column/binary/unary/cast/function/case/…），覆盖现有
   `sqlparser::Expr` 的核心子集；把 P1b 的 opaque `std.expr` 替换为 SSA。
 - `Expr → SSA → Expr` roundtrip；现有 plan 测试/golden 全绿。
 - 未覆盖表达式必须显式 `Unsupported`，不许静默转字符串。
-- 交付：表达式 dialect/ lowering/测试/提交。
+- 交付：表达式 lowering/测试/提交。
 
 ## P2：重写链迁移
 
