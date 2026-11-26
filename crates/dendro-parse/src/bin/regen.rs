@@ -709,9 +709,10 @@ fn regen_sqlite() -> Result<()> {
     let out_dir = std::env::temp_dir().join("dendro-parse-regen/sqlite");
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
 
-    // 1. 编译 lemon
+    // 1. 编译 lemon。每次重编而不是复用 /tmp 里的旧二进制：lemon.c 会随上游
+    //    版本更新，旧二进制会静默生成与源码不匹配的表（升级流程的隐性坑）。
     let lemon_bin = out_dir.join("lemon");
-    if !lemon_bin.exists() {
+    {
         let status = Command::new("cc")
             .arg("-O2")
             .arg("-o")
