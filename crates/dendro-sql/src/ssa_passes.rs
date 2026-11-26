@@ -33,6 +33,20 @@
 //! so every new use is dominated; existing `std.binary`/`std.nested` ops are
 //! updated in place.
 //!
+//! P2c adds [`EqCopyPass`], the SSA counterpart of
+//! [`crate::optimize::rewrite_eq_copy`]:
+//!
+//! - only `std.join` with `kind = "inner"` is considered;
+//! - equality keys are the `col = col` conjuncts of the `on` `AND` tree whose
+//!   first identifier on each side is a dotted compound identifier;
+//! - copyable predicates are `col >= / <= / = <i64>` conjuncts of a leaf
+//!   `Filter{Scan}` (reverse constants such as `5 <= a.x` flip the operator);
+//! - each predicate is copied to the other join side (l→r then r→l per key),
+//!   rewriting the column to the last segment of the other side's identifier;
+//!   a target filter gets the predicate `AND`ed onto its existing predicate,
+//!   a bare `std.scan` target is wrapped in a new `std.filter`;
+//! - every other shape is a no-op, exactly like the defensive legacy arms.
+//!
 //! The legacy `Plan` rewrite in [`crate::optimize`] stays the default path; these
 //! passes are exercised side-by-side by the differential tests.
 
@@ -48,6 +62,8 @@ const AND: &str = "AND";
 
 const IN_LIST_OP: &str = "std.in_list";
 const LITERAL_OP: &str = "std.literal";
+const COLUMN_OP: &str = "std.column";
+const SCAN_OP: &str = "std.scan";
 const PROJECT_OP: &str = "std.project";
 const SORT_OP: &str = "std.sort";
 const JOIN_OP: &str = "std.join";
@@ -746,4 +762,607 @@ fn single_result(op_id: OpId, mut results: Vec<ValueId>) -> Result<ValueId, Stri
         ));
     }
     Ok(results.remove(0))
+}
+
+// ---------------------------------------------------------------------------
+// P2c: equality-join predicate copy
+// ---------------------------------------------------------------------------
+
+/// SSA pass that copies single-table range/equality predicates across the
+/// equality keys of an inner join.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EqCopyPass;
+
+impl EqCopyPass {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Pass for EqCopyPass {
+    fn name(&self) -> &str {
+        "std.eq-copy"
+    }
+
+    fn run(&mut self, module: &mut Module) -> Result<(), String> {
+        copy_eq_predicates(module)
+    }
+}
+
+/// One `(qualified column, operator, i64 constant)` predicate extracted from a
+/// leaf `Filter{Scan}`, mirroring the legacy `CopyablePred`.
+#[derive(Debug, Clone)]
+struct CopyablePred {
+    /// Lowercased `table.column` path, exactly like the legacy collector.
+    col: String,
+    /// `">="`, `"<="` or `"="` only.
+    op: &'static str,
+    val: i64,
+}
+
+/// Identity of one injected comparison: target filter, rewritten column,
+/// operator and constant.  The stored join lets a repeated conjunct from the
+/// *same* join through (the legacy code injects every matching source row) while
+/// suppressing the same comparison arriving from a second join that shares the
+/// target filter in the DAG (legacy `Plan` trees never share, so they cannot
+/// express this case).
+type InjectedKey = (OpId, String, &'static str, i64);
+
+/// Copy equality-join predicates in every block.  Joins are visited in block
+/// order, which is a topological (children-before-parents) order for both the
+/// tree-shaped lowering and general DAGs, matching the legacy post-order walk.
+///
+/// Malformed join/binary/column/literal ops are explicit errors; shapes the
+/// legacy pass treats defensively as no-ops (non-inner joins, non-equality
+/// `on`, bare identifiers, non-leaf filters, non-i64 literals) are no-ops here
+/// too.
+pub fn copy_eq_predicates(module: &mut Module) -> Result<(), String> {
+    let mut joins = Vec::new();
+    for (block_index, block) in module.blocks.iter().enumerate() {
+        for &op_id in &block.ops {
+            let op = module
+                .ops
+                .get(op_id.0 as usize)
+                .ok_or_else(|| format!("block {block_index}: op {} is out of range", op_id.0))?;
+            if op.name == JOIN_OP {
+                joins.push(op_id);
+            }
+        }
+    }
+
+    let mut injected: BTreeMap<InjectedKey, OpId> = BTreeMap::new();
+    for join in joins {
+        copy_one_join(module, join, &mut injected)?;
+    }
+    Ok(())
+}
+
+fn copy_one_join(
+    module: &mut Module,
+    join: OpId,
+    injected: &mut BTreeMap<InjectedKey, OpId>,
+) -> Result<(), String> {
+    let (kind, on, mut left, mut right) = {
+        let op = module
+            .ops
+            .get(join.0 as usize)
+            .ok_or_else(|| format!("`{JOIN_OP}` op {} is out of range", join.0))?;
+        require_operand_count(op, 3)?;
+        let kind = match op.attrs.get("kind") {
+            Some(Attr::Str(kind)) => kind.clone(),
+            Some(other) => {
+                return Err(format!(
+                    "`{JOIN_OP}` op {} has a non-string `kind` attribute: {other:?}",
+                    join.0
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "`{JOIN_OP}` op {} is missing the `kind` attribute",
+                    join.0
+                ));
+            }
+        };
+        (kind, op.operands[2], op.operands[0], op.operands[1])
+    };
+    if kind != "inner" {
+        return Ok(());
+    }
+
+    let pairs = extract_eq_pairs(module, on)?;
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    // Both sides are sampled once, before any injection, exactly like the
+    // legacy `try_eq_copy` (an injected predicate never feeds the other
+    // direction of the same join).
+    let left_preds = extract_copyable(module, left)?;
+    let right_preds = extract_copyable(module, right)?;
+
+    for (left_id, right_id) in &pairs {
+        for pred in &left_preds {
+            if pred.col != *left_id {
+                continue;
+            }
+            let next = inject_copy(module, right, right_id, pred, join, injected)?;
+            if next != right {
+                set_operand(module, join, 1, next)?;
+                right = next;
+            }
+        }
+        for pred in &right_preds {
+            if pred.col != *right_id {
+                continue;
+            }
+            let next = inject_copy(module, left, left_id, pred, join, injected)?;
+            if next != left {
+                set_operand(module, join, 0, next)?;
+                left = next;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Equality keys of the `on` expression.  Mirrors the legacy walk: only `AND`
+/// nodes are traversed (parentheses and `OR` are opaque) and only `=` nodes
+/// contribute a pair.  For each side the **first** column reference is used,
+/// and the pair is kept only when both first references are dotted
+/// (qualified) names.
+fn extract_eq_pairs(module: &Module, on: ValueId) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    let mut visiting = BTreeSet::new();
+    walk_eq_pairs(module, on, &mut out, &mut visiting)?;
+    Ok(out)
+}
+
+fn walk_eq_pairs(
+    module: &Module,
+    value: ValueId,
+    out: &mut Vec<(String, String)>,
+    visiting: &mut BTreeSet<ValueId>,
+) -> Result<(), String> {
+    if !visiting.insert(value) {
+        return Err(format!(
+            "cycle while collecting equality-join keys at value %{}",
+            value.0
+        ));
+    }
+    let result = (|| {
+        let Some(op) = defining_op(module, value)? else {
+            return Ok(());
+        };
+        if op.name != BINARY_OP {
+            return Ok(());
+        }
+        match binary_op_text(op)? {
+            AND => {
+                let left = operand(op, 0)?;
+                let right = operand(op, 1)?;
+                walk_eq_pairs(module, left, out, visiting)?;
+                walk_eq_pairs(module, right, out, visiting)?;
+            }
+            "=" => {
+                let left = operand(op, 0)?;
+                let right = operand(op, 1)?;
+                let left = first_column(module, left, &mut BTreeSet::new())?;
+                let right = first_column(module, right, &mut BTreeSet::new())?;
+                if let (Some(left), Some(right)) = (left, right) {
+                    if left.contains('.') && right.contains('.') {
+                        out.push((left, right));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })();
+    visiting.remove(&value);
+    result
+}
+
+/// First column reference in expression pre-order, lowercased and dot-joined.
+/// The operand order of every P1c-2 expression op matches the `sqlparser::ast`
+/// field order, so this reproduces `expr_idents_pub`'s first element.
+fn first_column(
+    module: &Module,
+    value: ValueId,
+    visiting: &mut BTreeSet<ValueId>,
+) -> Result<Option<String>, String> {
+    if !visiting.insert(value) {
+        return Err(format!(
+            "cycle while scanning expression columns at value %{}",
+            value.0
+        ));
+    }
+    let result = (|| {
+        let Some(op) = defining_op(module, value)? else {
+            return Ok(None);
+        };
+        if op.name == COLUMN_OP {
+            return Ok(Some(column_path(op)?));
+        }
+        for &operand_value in &op.operands {
+            if let Some(path) = first_column(module, operand_value, visiting)? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    })();
+    visiting.remove(&value);
+    result
+}
+
+/// Lowercased `part.0.value.part.1.value...` path of a `std.column` op.
+fn column_path(op: &Operation) -> Result<String, String> {
+    let len = match op.attrs.get("part_len") {
+        Some(Attr::Int(raw)) if *raw >= 0 => *raw as usize,
+        Some(other) => {
+            return Err(format!(
+                "`{COLUMN_OP}` op has a non-negative-integer `part_len` attribute expected, got {other:?}"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "`{COLUMN_OP}` op is missing the `part_len` attribute"
+            ));
+        }
+    };
+    let mut parts = Vec::with_capacity(len);
+    for index in 0..len {
+        let attr = format!("part.{index}.value");
+        match op.attrs.get(&attr) {
+            Some(Attr::Str(value)) => parts.push(value.to_ascii_lowercase()),
+            Some(other) => {
+                return Err(format!(
+                    "`{COLUMN_OP}` op has a non-string `{attr}` attribute: {other:?}"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "`{COLUMN_OP}` op is missing the `{attr}` attribute"
+                ));
+            }
+        }
+    }
+    Ok(parts.join("."))
+}
+
+/// Extract copyable conjuncts from a leaf `Filter{Scan}`.  A bare `std.scan`
+/// (or any other shape) yields nothing, exactly like `extract_copyable`.
+fn extract_copyable(module: &Module, value: ValueId) -> Result<Vec<CopyablePred>, String> {
+    let Some(filter_op) = defining_op(module, value)? else {
+        return Ok(Vec::new());
+    };
+    if filter_op.name != FILTER_OP {
+        return Ok(Vec::new());
+    }
+    require_operand_count(filter_op, 2)?;
+    let input = filter_op.operands[0];
+    let pred = filter_op.operands[1];
+    let Some(input_op) = defining_op(module, input)? else {
+        return Ok(Vec::new());
+    };
+    if input_op.name != SCAN_OP {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    collect_copyable(module, pred, &mut out, &mut BTreeSet::new())?;
+    Ok(out)
+}
+
+fn collect_copyable(
+    module: &Module,
+    value: ValueId,
+    out: &mut Vec<CopyablePred>,
+    visiting: &mut BTreeSet<ValueId>,
+) -> Result<(), String> {
+    if !visiting.insert(value) {
+        return Err(format!(
+            "cycle while collecting copyable predicates at value %{}",
+            value.0
+        ));
+    }
+    let result = (|| {
+        let Some(op) = defining_op(module, value)? else {
+            return Ok(());
+        };
+        if op.name != BINARY_OP {
+            return Ok(());
+        }
+        let op_text = binary_op_text(op)?;
+        if op_text == AND {
+            let left = operand(op, 0)?;
+            let right = operand(op, 1)?;
+            collect_copyable(module, left, out, visiting)?;
+            collect_copyable(module, right, out, visiting)?;
+            return Ok(());
+        }
+        let flip = match op_text {
+            ">=" => "<=",
+            "<=" => ">=",
+            "=" => "=",
+            // `>`, `<`, `<>` and every non-comparison binary op are ignored.
+            _ => return Ok(()),
+        };
+        let injected_op: &'static str = match op_text {
+            ">=" => ">=",
+            "<=" => "<=",
+            "=" => "=",
+            _ => unreachable!("comparison operator was checked above"),
+        };
+        let left = operand(op, 0)?;
+        let right = operand(op, 1)?;
+        for (column, constant, predicate_op) in [(left, right, injected_op), (right, left, flip)] {
+            let Some(col) = compound_column(module, column)? else {
+                continue;
+            };
+            let Some(val) = numeric_literal(module, constant)? else {
+                continue;
+            };
+            out.push(CopyablePred {
+                col,
+                op: predicate_op,
+                val,
+            });
+        }
+        Ok(())
+    })();
+    visiting.remove(&value);
+    result
+}
+
+/// A `std.column` with exactly two parts, lowercased and dot-joined.  The
+/// legacy collector requires `Expr::CompoundIdentifier(parts)` with
+/// `parts.len() == 2`, so three-part names and parenthesized columns do not
+/// match (a `std.nested` op is not a `std.column`).
+fn compound_column(module: &Module, value: ValueId) -> Result<Option<String>, String> {
+    let Some(op) = defining_op(module, value)? else {
+        return Ok(None);
+    };
+    if op.name != COLUMN_OP {
+        return Ok(None);
+    }
+    match op.attrs.get("part_len") {
+        Some(Attr::Int(2)) => Ok(Some(column_path(op)?)),
+        Some(Attr::Int(_)) => Ok(None),
+        Some(other) => Err(format!(
+            "`{COLUMN_OP}` op has a non-integer `part_len` attribute: {other:?}"
+        )),
+        None => Err(format!(
+            "`{COLUMN_OP}` op is missing the `part_len` attribute"
+        )),
+    }
+}
+
+/// Plain numeric literal text that parses as `i64`; `std.nested`/`std.unary`
+/// wrappers do not match, mirroring the legacy `Expr::Value` requirement.
+fn numeric_literal(module: &Module, value: ValueId) -> Result<Option<i64>, String> {
+    let Some(op) = defining_op(module, value)? else {
+        return Ok(None);
+    };
+    if op.name != LITERAL_OP {
+        return Ok(None);
+    }
+    let kind = match op.attrs.get("kind") {
+        Some(Attr::Str(kind)) => kind,
+        Some(other) => {
+            return Err(format!(
+                "`{LITERAL_OP}` op has a non-string `kind` attribute: {other:?}"
+            ));
+        }
+        None => return Err(format!("`{LITERAL_OP}` op is missing the `kind` attribute")),
+    };
+    if kind != "number" {
+        return Ok(None);
+    }
+    let text = match op.attrs.get("value") {
+        Some(Attr::Str(text)) => text,
+        Some(other) => {
+            return Err(format!(
+                "`{LITERAL_OP}` op has a non-string `value` attribute: {other:?}"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "`{LITERAL_OP}` op is missing the `value` attribute"
+            ))
+        }
+    };
+    Ok(text.parse::<i64>().ok())
+}
+
+/// Inject one predicate into `target`, returning the value the caller should
+/// use for that join side (the target itself for a filter, or the new wrapping
+/// filter for a bare scan).
+fn inject_copy(
+    module: &mut Module,
+    target: ValueId,
+    target_id: &str,
+    pred: &CopyablePred,
+    join: OpId,
+    injected: &mut BTreeMap<InjectedKey, OpId>,
+) -> Result<ValueId, String> {
+    let Some(target_op_id) = defining_op_id(module, target)? else {
+        return Ok(target);
+    };
+    let target_name = module
+        .ops
+        .get(target_op_id.0 as usize)
+        .ok_or_else(|| format!("op {} is out of range", target_op_id.0))?
+        .name
+        .clone();
+    let target_col = target_id
+        .rsplit('.')
+        .next()
+        .unwrap_or(target_id)
+        .to_string();
+
+    match target_name.as_str() {
+        FILTER_OP => {
+            let (input, old_pred) = {
+                let op = module
+                    .ops
+                    .get(target_op_id.0 as usize)
+                    .ok_or_else(|| format!("op {} is out of range", target_op_id.0))?;
+                require_operand_count(op, 2)?;
+                (op.operands[0], op.operands[1])
+            };
+            let input_is_scan = defining_op(module, input)?.is_some_and(|op| op.name == SCAN_OP);
+            if !input_is_scan {
+                return Ok(target);
+            }
+
+            let key = (target_op_id, target_col.clone(), pred.op, pred.val);
+            if let Some(previous) = injected.get(&key) {
+                if *previous != join {
+                    // The same comparison was already copied into this shared
+                    // filter by another join; do not AND it twice.
+                    return Ok(target);
+                }
+            }
+
+            let block = block_containing(module, target_op_id)?;
+            let (column_op, column) = add_column(module, block, &target_col)?;
+            let (literal_op, literal) = add_number_literal(module, block, pred.val)?;
+            let (compare_op, compare) = add_binary(module, block, column, pred.op, literal)?;
+            let (and_op, and) = add_binary(module, block, old_pred, AND, compare)?;
+            module
+                .ops
+                .get_mut(target_op_id.0 as usize)
+                .ok_or_else(|| format!("op {} is out of range", target_op_id.0))?
+                .operands[1] = and;
+            insert_ops_before(
+                module,
+                block,
+                target_op_id,
+                &[column_op, literal_op, compare_op, and_op],
+            )?;
+            injected.insert(key, join);
+            Ok(target)
+        }
+        SCAN_OP => {
+            let block = block_containing(module, join)?;
+            let (column_op, column) = add_column(module, block, &target_col)?;
+            let (literal_op, literal) = add_number_literal(module, block, pred.val)?;
+            let (compare_op, compare) = add_binary(module, block, column, pred.op, literal)?;
+            let (filter_op, results) = module.add_op(
+                block,
+                FILTER_OP,
+                vec![target, compare],
+                vec![Type::Other("plan".to_string())],
+                BTreeMap::new(),
+                Vec::new(),
+            );
+            let filter = single_result(filter_op, results)?;
+            insert_ops_before(
+                module,
+                block,
+                join,
+                &[column_op, literal_op, compare_op, filter_op],
+            )?;
+            Ok(filter)
+        }
+        // Non-leaf target (project/aggregate/join/...): defensive no-op.
+        _ => Ok(target),
+    }
+}
+
+fn add_column(
+    module: &mut Module,
+    block: BlockId,
+    column: &str,
+) -> Result<(OpId, ValueId), String> {
+    let attrs = BTreeMap::from([
+        ("part_len".to_string(), Attr::Int(1)),
+        ("part.0.value".to_string(), Attr::Str(column.to_string())),
+    ]);
+    let (op_id, results) = module.add_op(
+        block,
+        COLUMN_OP,
+        Vec::new(),
+        vec![Type::Other(EXPR_TYPE.to_string())],
+        attrs,
+        Vec::new(),
+    );
+    let value = single_result(op_id, results)?;
+    Ok((op_id, value))
+}
+
+fn add_number_literal(
+    module: &mut Module,
+    block: BlockId,
+    number: i64,
+) -> Result<(OpId, ValueId), String> {
+    let attrs = BTreeMap::from([
+        ("kind".to_string(), Attr::Str("number".to_string())),
+        ("value".to_string(), Attr::Str(number.to_string())),
+        ("long".to_string(), Attr::Bool(false)),
+    ]);
+    let (op_id, results) = module.add_op(
+        block,
+        LITERAL_OP,
+        Vec::new(),
+        vec![Type::Other(EXPR_TYPE.to_string())],
+        attrs,
+        Vec::new(),
+    );
+    let value = single_result(op_id, results)?;
+    Ok((op_id, value))
+}
+
+fn add_binary(
+    module: &mut Module,
+    block: BlockId,
+    lhs: ValueId,
+    op_text: &str,
+    rhs: ValueId,
+) -> Result<(OpId, ValueId), String> {
+    let attrs = BTreeMap::from([("op".to_string(), Attr::Str(op_text.to_string()))]);
+    let (op_id, results) = module.add_op(
+        block,
+        BINARY_OP,
+        vec![lhs, rhs],
+        vec![Type::Bool],
+        attrs,
+        Vec::new(),
+    );
+    let value = single_result(op_id, results)?;
+    Ok((op_id, value))
+}
+
+fn defining_op_id(module: &Module, value: ValueId) -> Result<Option<OpId>, String> {
+    let value_ref = module
+        .values
+        .get(value.0 as usize)
+        .ok_or_else(|| format!("value %{} is out of range", value.0))?;
+    match value_ref.def {
+        ValueDef::Op { op, .. } => Ok(Some(op)),
+        ValueDef::BlockArg { .. } => Ok(None),
+    }
+}
+
+fn block_containing(module: &Module, op_id: OpId) -> Result<BlockId, String> {
+    module
+        .blocks
+        .iter()
+        .position(|block| block.ops.contains(&op_id))
+        .map(|index| BlockId(index as u32))
+        .ok_or_else(|| format!("op {} does not belong to any block", op_id.0))
+}
+
+fn set_operand(
+    module: &mut Module,
+    op_id: OpId,
+    index: usize,
+    value: ValueId,
+) -> Result<(), String> {
+    let operand = module
+        .ops
+        .get_mut(op_id.0 as usize)
+        .and_then(|op| op.operands.get_mut(index))
+        .ok_or_else(|| format!("op {} operand slot {index} is out of range", op_id.0))?;
+    *operand = value;
+    Ok(())
 }
