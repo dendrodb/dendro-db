@@ -291,9 +291,9 @@ impl Module {
     }
 }
 
+/// A name is a terminator iff the op definition declares the `Terminator`
+/// trait.  The registry (`ops/*.td` -> `ops_gen.rs`) is the single source of
+/// truth; an unregistered name is never treated as a terminator.
 pub fn is_terminator_name(name: &str) -> bool {
-    matches!(
-        name,
-        "std.return" | "std.yield" | "std.br" | "std.cond_br" | "std.unreachable"
-    )
+    crate::ops::lookup_op(name).is_some_and(|op| op.is_terminator())
 }

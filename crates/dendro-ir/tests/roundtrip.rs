@@ -109,7 +109,10 @@ fn verifier_rejects_bad_filter_predicate() {
         vec![],
     );
     let errors = verify(&m).expect_err("non-bool predicate must be rejected");
-    assert!(errors
-        .iter()
-        .any(|e| e.message.contains("predicate must be !bool")));
+    assert!(
+        errors
+            .iter()
+            .any(|e| { e.message.contains("std.filter") && e.message.contains("must be !bool") }),
+        "missing predicate diagnostic: {errors:?}"
+    );
 }

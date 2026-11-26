@@ -7,6 +7,8 @@
 //! Design and migration plan: `docs/DESIGN-ir-v2-ssa.md`.
 
 pub mod model;
+pub mod ops;
+mod ops_gen;
 pub mod text;
 pub mod verify;
 
@@ -14,6 +16,7 @@ pub use model::{
     Attr, Block, BlockId, ColumnType, FuncId, Function, Module, OpId, Operation, Region, RegionId,
     RelType, Span, Type, Value, ValueDef, ValueId,
 };
+pub use ops::{lookup_op, ops, Constraint, OpInfo, Port, Portability, Trait};
 pub use verify::{verify, VerifyError};
 
 /// Convenience type used by builders/parsers; not a stable wire format.

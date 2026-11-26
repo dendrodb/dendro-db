@@ -8,4 +8,8 @@ publish = false
 
 [dependencies]
 
+[[bin]]
+name = "regen-ops"
+path = "src/bin/regen_ops.rs"
+
 [dev-dependencies]

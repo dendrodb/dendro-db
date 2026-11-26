@@ -5,17 +5,20 @@
 //! - uses are dominated (single-block SSA; cross-block values must be block
 //!   arguments of the use block, so recursive CTE/control-flow can be added
 //!   without relaxing the rule silently);
-//! - function bodies terminate with `std.return`;
-//! - `std.filter`/`std.return` have their minimum type shape checked.
+//! - every op is registered in `ops/*.td` (via the generated table);
+//! - operand/result arity and declared port constraints match the registry;
+//! - function bodies terminate with a registered terminator;
+//! - the `std.return` operand type matches the function result.
 //!
 //! Verification is intentionally strict: passes must not grow the accepted
-//! set unnoticed.
+//! set unnoticed.  Regions/effects/schemas are not checked yet (P1c+).
 
 use std::collections::BTreeMap;
 
 use crate::model::{
-    is_terminator_name, Attr, BlockId, FuncId, Module, OpId, RegionId, Type, ValueDef, ValueId,
+    is_terminator_name, Attr, BlockId, FuncId, Module, OpId, Operation, RegionId, ValueDef, ValueId,
 };
+use crate::ops::{lookup_op, OpInfo, Port};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyError {
@@ -238,31 +241,123 @@ fn check_ops(module: &Module, errors: &mut Vec<VerifyError>) {
                 )));
             }
         }
-        if op.name == "std.return" {
-            if op.operands.len() != 1 {
-                errors.push(VerifyError::new(format!(
-                    "op {i} (std.return): expected 1 operand, got {}",
-                    op.operands.len()
-                )));
+        let Some(info) = lookup_op(&op.name) else {
+            errors.push(VerifyError::new(format!(
+                "op {i} ({}): not registered in ops/*.td; add a definition and run \
+                 `cargo run -p dendro-ir --bin regen-ops`",
+                op.name
+            )));
+            continue;
+        };
+        check_ports(
+            module,
+            i,
+            op,
+            info.operands,
+            &op.operands,
+            "operand",
+            errors,
+        );
+        check_ports(module, i, op, info.results, &op.results, "result", errors);
+    }
+}
+
+/// Check one operand/result list against its declared ports: arity first, then
+/// each value's type against the port constraint.  Ports whose values are out
+/// of range are skipped (the range check above already reported them).
+fn check_ports(
+    module: &Module,
+    op_index: usize,
+    op: &Operation,
+    ports: &[Port],
+    values: &[ValueId],
+    kind: &str,
+    errors: &mut Vec<VerifyError>,
+) {
+    let (min, max) = OpInfo::arity(ports);
+    if values.len() < min || values.len() > max {
+        errors.push(VerifyError::new(format!(
+            "op {op_index} ({}): {kind}s declared as {}, got {}",
+            op.name,
+            describe_arity(min, max),
+            values.len()
+        )));
+        return;
+    }
+    let Some(slots) = assign_slots(ports, values.len()) else {
+        errors.push(VerifyError::new(format!(
+            "op {op_index} ({}): cannot match {} {kind}s to the declared ports",
+            op.name,
+            values.len()
+        )));
+        return;
+    };
+    for (port, slot) in ports.iter().zip(slots) {
+        for index in slot {
+            let value = values[index];
+            if (value.0 as usize) >= module.values.len() {
+                continue;
             }
-            if !op.regions.is_empty() || !op.results.is_empty() {
+            let ty = &module.values[value.0 as usize].ty;
+            if !port.constraint.accepts(ty) {
                 errors.push(VerifyError::new(format!(
-                    "op {i} (std.return): must not have results or regions"
+                    "op {op_index} ({}): {kind} {index} (`{}`) must be {}, got {:?}",
+                    op.name,
+                    port.name,
+                    port.constraint.describe(),
+                    ty
                 )));
             }
         }
-        if op.name == "std.filter" {
-            if op.operands.len() != 2 {
-                errors.push(VerifyError::new(format!(
-                    "op {i} (std.filter): expected 2 operands, got {}",
-                    op.operands.len()
-                )));
-            } else if module.values[op.operands[1].0 as usize].ty != Type::Bool {
-                errors.push(VerifyError::new(format!(
-                    "op {i} (std.filter): predicate must be !bool"
-                )));
+    }
+}
+
+fn describe_arity(min: usize, max: usize) -> String {
+    if max == usize::MAX {
+        format!("at least {min}")
+    } else if min == max {
+        format!("{min}")
+    } else {
+        format!("{min}..={max}")
+    }
+}
+
+/// Assign each actual operand/result index to one declared port.  Fixed ports
+/// consume one value, `Optional` consumes one only if the remaining values are
+/// enough for the following fixed ports, `Variadic` takes the remainder.
+/// Returns `None` if the count cannot be distributed (arity was checked before).
+fn assign_slots(ports: &[Port], count: usize) -> Option<Vec<Vec<usize>>> {
+    let mut suffix_min = vec![0usize; ports.len() + 1];
+    for index in (0..ports.len()).rev() {
+        let required = usize::from(!ports[index].variadic && !ports[index].optional);
+        suffix_min[index] = suffix_min[index + 1] + required;
+    }
+    let mut slots: Vec<Vec<usize>> = vec![Vec::new(); ports.len()];
+    let mut used = 0usize;
+    for (index, port) in ports.iter().enumerate() {
+        let remaining = count.checked_sub(used)?;
+        let rest_min = suffix_min[index + 1];
+        if port.variadic {
+            let take = remaining.checked_sub(rest_min)?;
+            slots[index] = (0..take).map(|offset| used + offset).collect();
+            used += take;
+        } else if port.optional {
+            if remaining > rest_min {
+                slots[index].push(used);
+                used += 1;
             }
+        } else {
+            if remaining <= rest_min {
+                return None;
+            }
+            slots[index].push(used);
+            used += 1;
         }
+    }
+    if used == count {
+        Some(slots)
+    } else {
+        None
     }
 }
 
