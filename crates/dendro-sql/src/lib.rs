@@ -22,6 +22,7 @@ pub mod plan;
 pub mod policy;
 pub mod privs;
 pub mod scan;
+pub mod ssa_bridge;
 pub mod stmtir;
 pub mod text_util;
 pub mod validate;

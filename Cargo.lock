@@ -1011,6 +1011,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dendro-sql"
+version = "0.1.0"
+dependencies = [
+ "dendro-ir",
+ "serde",
+ "serde_json",
+ "sqlparser",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "dendro-sqlite"
 version = "0.1.0"
 dependencies = [
