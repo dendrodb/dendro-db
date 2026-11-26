@@ -2,6 +2,9 @@
 
 > 状态：G0/G1 实施依据。来源：REQ-sql-frontend-standalone.md（R1–R8）+ 网关模式双轴
 > （ERP-ARCH.md OQL 网关）+ GLM-5.4 架构评审（2026-11-25，已合并）。
+> **IR v2 更新（2026-11-26）**：`Plan` 的 enum 形状与 `sqlparser::ast::Expr` 载体将由
+> [DESIGN-ir-v2-ssa.md](DESIGN-ir-v2-ssa.md) 的 SSA/Op/方言分层替代；本文的 Catalog IR、
+> Statement 语义、scope 证据、Effects 与两道门继续有效，迁移后作为 SSA 分析结果保留。
 > 硬约束：dendro-sql 永不依赖 dendro-core；现有行为零变化（R6，G0 差分语料兜底）。
 
 ## 0. 定位与两种模式
