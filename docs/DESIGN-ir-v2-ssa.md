@@ -4,6 +4,15 @@
 > 的语义（scope 证据、Effects、两道门、策略边界）继续有效，只是改为 SSA/Op 上的分析结果。
 > 现有实现：`crates/dendro-sql/src/{plan,stmtir,catalog}.rs`；v1 仍以 `sqlparser::ast::Expr`
 > 承载表达式，本文的目标之一是把这个 Rust 专用依赖从 IR 中拿掉。
+>
+> **已定决策（2026-11-26）**：
+> 1. SSA 核心是**独立 crate `crates/dendro-ir`**，不依赖 dendro-sql/core/parse/sqlparser；
+>    `dendro-sql` 依赖它，方向为 `parse AST → dendro-sql lowering → dendro-ir`。
+> 2. 文本形式**两种都支持**（参考 LLVM 的 `.ll` 文本 + bitcode 思路）：MLIR-like pretty
+>    文本 + S-expression canonical 文本；两者解析到同一 `Module`，round-trip 等价。
+> 3. 能力表采用 **TOML 源 + regen 生成 Rust 静态表**，提交生成物；运行期不读文件、不做 IO。
+> 4. hint **尽可能保留/翻译**：先 native，再等价/近似翻译，再降级为 SQL 注释，最后才 drop；
+>    每次 disposition 进 `MigrationReport`。
 
 ## 0. 结论
 
@@ -138,22 +147,39 @@ pub struct TableType { pub name: TableName, pub scope: Scope }
 - DDL：`std.create_table` 等只覆盖可移植子集；方言特有 DDL 用 `pg.ddl` / `mysql.ddl` /
   `sqlite.ddl` 信封，legalization 决定能否翻译。**不把三方言 DDL 全建模成巨型 enum。**
 
-### 3.4 文本格式（可读、可 golden）
+### 3.4 文本格式（两种都支持，参考 LLVM）
 
-```text
-module {
-  func @q(%t: !table<users>) -> !rel<id: i64, name: text> {
-    %0 = std.scan %t : !rel<id: i64, name: text>
-    %1 = std.field %0, "id" : !col<i64>
-    %2 = std.const 10 : !i64
-    %3 = std.gt %1, %2 : !bool
-    %4 = std.filter %0, %3 : !rel<id: i64, name: text>
-    std.return %4
-  }
-}
-```
+LLVM 同时提供可读 `.ll` 与 bitcode；MLIR 同时提供 generic/pretty 语法。v2 先落两种文本，
+共用一个内存 `Module` 与同一套 Verifier：
 
-文本格式第一优先是**稳定、可 diff、可 round-trip**；不追求和 SQL 文本同形。
+1. **MLIR-like pretty text**（主格式，人读/golden/EXPLAIN）：
+   ```text
+   module {
+     func @q(%t: !table<users>) -> !rel<id: i64, name: text> {
+       %0 = std.scan %t : !rel<id: i64, name: text>
+       %1 = std.field %0, "id" : !col<i64>
+       %2 = std.const 10 : !i64
+       %3 = std.gt %1, %2 : !bool
+       %4 = std.filter %0, %3 : !rel<id: i64, name: text>
+       std.return %4
+     }
+   }
+   ```
+2. **S-expression canonical text**（机器/稳定 diff/跨语言交换）：
+   ```text
+   (module
+     (func @q ((%t (table users))) (rel (id i64) (name text))
+       (op std.scan %t : (rel (id i64) (name text)))
+       (op std.field %0 "id" : (col i64))
+       ...))
+   ```
+   S-expression 的括号/字段顺序固定，适合做 golden 和跨语言前端（Go/Zig）输出的
+   **稳定契约**；MLIR-like 更适合人读。
+3. 后续可加 binary（bitcode 类比）；P1 不做。两种文本都必须能 parse → print → parse
+   得到结构等价 `Module`，并有 golden round-trip 测试。
+
+文本格式第一优先是**稳定、可 diff、可 round-trip**；不追求和 SQL 文本同形。两种格式的
+Op/Type/Attr 名称必须来自同一个注册表，禁止各写一套。
 
 ## 4. Dialect 与 Op 注册
 
@@ -194,7 +220,7 @@ source span，迁移报告和错误消息据此定位，不丢来源。
 | 标准核心 | `SELECT/FROM/WHERE/GROUP BY/HAVING/ORDER BY`、`INNER/LEFT JOIN`、`CASE`、`CAST` | `std` |
 | 标准可选/常见 | `WITH`、窗口函数、`MERGE`、`FETCH FIRST` | `std`/`Portable` |
 | 方言语法 | `LIMIT`（非标准但常见）、`DISTINCT ON`（PG）、`ON DUPLICATE KEY`（MySQL）、`INDEXED BY`（SQLite） | `Portable`/`Dialect` |
-| 元数据/提示 | `ENGINE=InnoDB`、`ALGORITHM=INPLACE`、`INDEX USING BTREE`、optimizer hint、`COMMENT` | `Droppable(MetadataOnly/PerformanceOnly)` |
+| 元数据/提示 | `ENGINE=InnoDB`、`ALGORITHM=INPLACE`、`INDEX USING BTREE`、optimizer hint、`COMMENT` | `Droppable(MetadataOnly/PerformanceOnly)`；hint 走独立“尽可能保留”路径 |
 | 纯方言语义 | `RETURNING`（MySQL 无）、窗口 frame `EXCLUDE`（MySQL 8 无）、PG 数组/range、`COPY` | `Dialect`，通常 `Unsupported` 或 `Lossy` |
 
 原则：**能进 `std` 的绝不留在方言 Op；只有语义确实依赖方言的才保留。** `std` 也要版本化
@@ -219,8 +245,8 @@ pub enum Support {
 }
 
 pub enum LossKind {
-    MetadataOnly,       // 丢注释/引擎/算法/提示
-    PerformanceOnly,    // 语义不变，可能变慢
+    MetadataOnly,       // 丢注释/引擎/算法
+    PerformanceOnly,    // 丢 hint/索引提示；语义不变，可能变慢
     SemanticsChanged,   // 结果可能不同——默认禁止
     DataLoss,           // 可能丢数据——默认禁止
 }
@@ -230,12 +256,24 @@ pub enum LossKind {
 `max_loss` 取上界。`Droppable` 是 Op/属性上的显式标记（例如 index hint、`INDEXED BY`、
 `ENGINE=...`），只有 `Droppable` 才能在 `Silent` 策略下被删除。
 
-能力表是**每 target + 版本**的数据（编译期静态表，或 regen 生成的 Rust 表；不做运行期 IO）。
+能力表是**每 target + 版本**的数据。这里不是一个哲学问题，而是一个工程选择：
+
+- **A. 直接写 Rust 静态表**：编译期检查强，但没有 review diff、改一行要重编译、矩阵大了难维护；
+- **B. TOML/JSON 作为源 + build.rs 或 regen 生成 Rust 静态表**（**采用**）：能力矩阵是数据，
+  放 `capabilities/{pg,mysql,sqlite}-{version}.toml`，由 `cargo run -p dendro-ir --bin regen-caps`
+  生成 `src/caps_gen.rs` 并提交；运行期只读静态表，**不读文件、不做 IO**；
+- **C. 运行期读配置文件**：拒绝——破坏 R1 纯逻辑/no-IO 边界，且部署不可复现。
+
+TOML 的 schema 在生成器里校验（未知 Op、未知 LossKind、缺 target 版本都编译期失败）；
+生成的 Rust 表带 `source_hash`，能力表改动必须伴随生成物 diff。
 
 ### 6.2 策略
 
 ```rust
 pub enum OnIncompatible { Error, Silent }
+
+/// hint 的降级顺序：能保留就保留，不能保留再考虑注释/丢弃。
+pub enum HintFallback { PreserveAsComment, Drop, Error }
 
 pub struct MigrationPolicy {
     pub on_incompatible: OnIncompatible,
@@ -243,6 +281,8 @@ pub struct MigrationPolicy {
     pub max_loss: LossKind,
     /// 显式允许语义变化（危险开关；默认 false）。
     pub allow_semantic_loss: bool,
+    /// hint 专用策略；默认 PreserveAsComment（尽可能参考/保留）。
+    pub hint_fallback: HintFallback,
     /// 是否保留原始 SQL 片段用于诊断。
     pub keep_origin: bool,
 }
@@ -255,8 +295,17 @@ Legalization 顺序（尽最大可能兼容）：
 3. 有损重写，且 `loss <= max_loss` → `Lossy`；
 4. 仍不支持：
    - `Error`：编译错误，带 source span、Op、target、原因；
-   - `Silent`：**只允许丢弃 `Droppable` 的 Op/属性**（元数据、提示、性能开关）；
+   - `Silent`：**只允许丢弃 `Droppable` 的 Op/属性**（元数据、性能开关；hint 走独立路径）；
      语义性 Op 即使 `Silent` 也报错，除非 `allow_semantic_loss=true` 且显式接受损失。
+
+**hint 单独走“尽可能保留”路径**（不直接套用 drop）：
+
+1. target 原生支持同一 hint → `Native`；
+2. 有等价/近似 hint → `Translated`（语义不变、性能可能变化）；
+3. target 不支持但接受 SQL 注释 → `PreserveAsComment`（默认）；
+4. 注释也不接受 → 按 `hint_fallback`：`Drop`（进报告）或 `Error`。
+
+hint 永远不是“先丢”；`PreserveAsComment` 让目标 DBA 仍能看到原始提示，符合“尽可能参考”。
 
 **Silent 不是“静默错译”**：它表示“不向用户报错，但该特性被删除/降级”，并且必须进入
 `MigrationReport.dropped/lossy` 与遥测。这样既满足“可选静默”，又不会让权限/数据语义
@@ -269,6 +318,7 @@ pub struct MigrationReport {
     pub exact: Vec<MigrationStep>,
     pub lossy: Vec<MigrationStep>,   // 含 LossKind
     pub dropped: Vec<MigrationStep>, // 仅 Droppable
+    pub hints: Vec<HintStep>,        // Native/Translated/PreserveAsComment/Dropped
     pub errors: Vec<MigrationError>,
 }
 ```
@@ -284,8 +334,8 @@ pub struct MigrationReport {
 | `mysql.on_duplicate_key_update` | PG/SQLite | 转 `std.upsert` + `ON CONFLICT`；无唯一键证据 → `Unsupported` |
 | `std.upsert` | MySQL | 转 `ON DUPLICATE KEY UPDATE`；冲突目标不可表达时 `Lossy(SemanticsChanged)`/拒绝 |
 | `pg.returning` | MySQL 8.0 | 原生不支持；`Unsupported`（不要伪造一条 SELECT 冒充 DML 返回） |
-| `sqlite.indexed_by` | PG/MySQL | `Droppable(PerformanceOnly)`；Silent 可丢弃 |
-| `mysql.index_hint` / optimizer hint | 任意 | `Droppable(PerformanceOnly)`；Silent 可丢弃 |
+| `sqlite.indexed_by` | PG/MySQL | `Droppable(PerformanceOnly)`；先尝试注释保留，最后才 drop，进报告 |
+| `mysql.index_hint` / optimizer hint | 任意 | hint 专用：Native → Translated → `PreserveAsComment` → Drop/Error |
 | `pg::cast` | 任意 | `std.cast`；`Exact` |
 | `FILTER (WHERE ...)` | 无 FILTER 的 target | 改写成聚合内 `CASE`；`Exact` |
 | 窗口 frame `EXCLUDE` | MySQL 8 | `Unsupported`；不能静默改成无 EXCLUDE |
@@ -338,10 +388,21 @@ v1 现状：`Plan` enum + `StatementIr` + `sqlparser::ast::Expr`；重写链是 
 - **非目标**：不引入 C++ MLIR；不做完整过程化 SQL/存储过程（先留 Region/Block 扩展位）；
   不在本期做 cost-based optimizer；不承诺所有方言 DDL 全建模。
 
-## 10. 待定决策
+## 10. 已定决策与剩余问题
 
-1. SSA 核心放 `crates/dendro-ir`（独立纯 crate）还是 `dendro-sql/src/ir/` 起步？
-2. 文本格式用 MLIR-like 自定义语法，还是 S-expression（更易 parse）？
-3. 能力表用 Rust 静态表 / TOML→build.rs 生成 / regen 生成？必须保持无运行期 IO。
-4. `Silent` 的默认 `max_loss` 是否就是 `MetadataOnly`，`PerformanceOnly` 是否也要显式开启？
-5. 是否评估 `pliron` 等 Rust MLIR-like 框架，还是自研最小 SSA（建议自研，依赖可控）。
+已定（2026-11-26）：
+
+1. **独立 crate**：`crates/dendro-ir`；`dendro-sql` 依赖它，`dendro-ir` 不反向依赖
+   dendro-sql/core/parse/sqlparser。
+2. **两种文本都支持**：MLIR-like pretty + S-expression canonical；同一 `Module`、同一注册表、
+   双向 round-trip；binary 后续再议（参考 LLVM `.ll`/bitcode）。
+3. **能力表**：TOML 源 + `regen-caps` 生成 `caps_gen.rs`（提交生成物），运行期无 IO。
+4. **hint**：Native → Translated → `PreserveAsComment`（默认）→ Drop/Error；每次 disposition
+   进 `MigrationReport.hints`，不“先丢”。
+
+仍需在 P1 开工前定的小项：
+
+1. S-expression 的字段顺序/转义规则（先定一版，后续按 semver 演进）。
+2. `max_loss` 默认 `MetadataOnly` 是否保持；hint 走独立策略，不受 `max_loss` 影响（本文采用）。
+3. `regen-caps` 放 `dendro-ir` 的 bin 还是 workspace 级 `regen` 子命令。
+4. 是否评估 `pliron` 等 Rust MLIR-like 框架，还是自研最小 SSA（建议自研，依赖可控）。
