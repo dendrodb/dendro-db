@@ -586,8 +586,12 @@ fn legacy_std_expr_module_still_decodes() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// P1c-3: aggregate/window expression SSA
+// ---------------------------------------------------------------------------
+
 #[test]
-fn aggregate_and_window_expressions_stay_attributes_until_p1c3() {
+fn aggregate_and_window_expressions_are_ssa_operands() {
     let plan = Plan::Aggregate {
         keys: vec![e("dept")],
         aggs: vec![AggCall {
@@ -610,28 +614,235 @@ fn aggregate_and_window_expressions_stay_attributes_until_p1c3() {
         }),
     };
     let (module, root) = ssa(&plan);
-    verify(&module).expect("aggregate/window text attributes still verify");
+    verify(&module).expect("typed aggregate/window must verify");
     let aggregate = module
         .ops
         .iter()
         .find(|op| op.name == "std.aggregate")
         .expect("std.aggregate");
+    // input + one key + one aggregate argument
+    assert_eq!(aggregate.operands.len(), 3);
     assert_eq!(
-        aggregate.operands.len(),
-        1,
-        "TODO(P1c-3): aggregate keys/args are not SSA operands yet"
+        aggregate.attrs.get("expr_layout"),
+        Some(&Attr::Str("ssa".into()))
     );
-    assert!(aggregate.attrs.contains_key("keys_len"));
+    assert_eq!(aggregate.attrs.get("keys_len"), Some(&Attr::Int(1)));
+    assert_eq!(aggregate.attrs.get("aggs.0.arg_index"), Some(&Attr::Int(1)));
+    assert!(
+        !aggregate.attrs.contains_key("keys.0") && !aggregate.attrs.contains_key("aggs.0.arg"),
+        "typed aggregate must not carry expression text: {:?}",
+        aggregate.attrs
+    );
     let window = module
         .ops
         .iter()
         .find(|op| op.name == "std.window")
         .expect("std.window");
+    // input + no call argument + one partition key + one order key
+    assert_eq!(window.operands.len(), 3);
     assert_eq!(
-        window.operands.len(),
-        1,
-        "TODO(P1c-3): window calls are not SSA operands yet"
+        window.attrs.get("calls.0.partition_len"),
+        Some(&Attr::Int(1))
     );
-    assert!(window.attrs.contains_key("calls_len"));
+    assert_eq!(window.attrs.get("calls.0.order_len"), Some(&Attr::Int(1)));
+    assert_eq!(
+        window.attrs.get("calls.0.order.0.asc"),
+        Some(&Attr::Bool(true))
+    );
+    assert!(
+        !window.attrs.contains_key("calls.0.arg")
+            && !window.attrs.contains_key("calls.0.partition.0")
+            && !window.attrs.contains_key("calls.0.order.0.expr"),
+        "typed window must not carry expression text: {:?}",
+        window.attrs
+    );
+    assert!(
+        module.ops.iter().all(|op| op.name != "std.expr"),
+        "aggregate/window must not fall back to std.expr"
+    );
     assert_eq!(ssa_to_plan(&module, root).expect("decodes"), plan);
+}
+
+#[test]
+fn aggregate_and_window_typed_layout_covers_all_call_shapes() {
+    let plan = Plan::Aggregate {
+        keys: vec![e("dept"), e("region")],
+        aggs: vec![
+            AggCall {
+                func: "count".into(),
+                arg: None,
+                distinct: false,
+                is_star: true,
+                display: "COUNT(*)".into(),
+            },
+            AggCall {
+                func: "sum".into(),
+                arg: Some(e("amount")),
+                distinct: true,
+                is_star: false,
+                display: "SUM(DISTINCT amount)".into(),
+            },
+        ],
+        input: Box::new(Plan::Window {
+            calls: vec![
+                WindowCall {
+                    func: "row_number".into(),
+                    arg: None,
+                    partition_by: vec![e("dept")],
+                    order_by: vec![(e("salary"), false), (e("id"), true)],
+                    synth_col: "__w0".into(),
+                    display: "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id ASC)"
+                        .into(),
+                },
+                WindowCall {
+                    func: "sum".into(),
+                    arg: Some(e("amount")),
+                    partition_by: vec![],
+                    order_by: vec![],
+                    synth_col: "__w1".into(),
+                    display: "SUM(amount) OVER ()".into(),
+                },
+            ],
+            input: Box::new(scan("payroll")),
+        }),
+    };
+    let (module, root) = ssa(&plan);
+    verify(&module).expect("typed aggregate/window must verify");
+    let aggregate = module
+        .ops
+        .iter()
+        .find(|op| op.name == "std.aggregate")
+        .expect("std.aggregate");
+    // input + 2 keys + 1 SUM argument (COUNT(*) has none)
+    assert_eq!(aggregate.operands.len(), 4);
+    assert_eq!(aggregate.attrs.get("aggs.1.arg_index"), Some(&Attr::Int(2)));
+    assert!(
+        !aggregate.attrs.contains_key("aggs.0.arg_index"),
+        "COUNT(*) must not consume an expression operand"
+    );
+    let window = module
+        .ops
+        .iter()
+        .find(|op| op.name == "std.window")
+        .expect("std.window");
+    // input + (0 arg + 1 partition + 2 order) + (1 arg + 0 + 0)
+    assert_eq!(window.operands.len(), 5);
+    assert_eq!(
+        window.attrs.get("calls.0.order.0.asc"),
+        Some(&Attr::Bool(false))
+    );
+    assert_eq!(
+        window.attrs.get("calls.0.order.1.asc"),
+        Some(&Attr::Bool(true))
+    );
+    assert_eq!(window.attrs.get("calls.1.arg_index"), Some(&Attr::Int(3)));
+    assert!(module.ops.iter().all(|op| op.name != "std.expr"));
+    assert_eq!(ssa_to_plan(&module, root).expect("decodes"), plan);
+}
+
+#[test]
+fn legacy_aggregate_and_window_attribute_modules_still_decode() {
+    use std::collections::BTreeMap;
+
+    let plan_ty = dendro_ir::Type::Other("plan".into());
+    let mut module = dendro_ir::Module::new();
+    let (_func, entry) = module.add_function("plan", vec![], plan_ty.clone());
+
+    let (_, values) = module.add_op(
+        entry,
+        "std.values",
+        vec![],
+        vec![plan_ty.clone()],
+        BTreeMap::new(),
+        vec![],
+    );
+    let mut aggregate_attrs = BTreeMap::new();
+    aggregate_attrs.insert("keys_len".into(), Attr::Int(1));
+    aggregate_attrs.insert("keys.0".into(), Attr::Str("dept".into()));
+    aggregate_attrs.insert("aggs_len".into(), Attr::Int(2));
+    aggregate_attrs.insert("aggs.0.func".into(), Attr::Str("count".into()));
+    aggregate_attrs.insert("aggs.0.distinct".into(), Attr::Bool(false));
+    aggregate_attrs.insert("aggs.0.is_star".into(), Attr::Bool(true));
+    aggregate_attrs.insert("aggs.0.display".into(), Attr::Str("COUNT(*)".into()));
+    aggregate_attrs.insert("aggs.1.func".into(), Attr::Str("sum".into()));
+    aggregate_attrs.insert("aggs.1.arg".into(), Attr::Str("amount".into()));
+    aggregate_attrs.insert("aggs.1.distinct".into(), Attr::Bool(true));
+    aggregate_attrs.insert("aggs.1.is_star".into(), Attr::Bool(false));
+    aggregate_attrs.insert(
+        "aggs.1.display".into(),
+        Attr::Str("SUM(DISTINCT amount)".into()),
+    );
+    let (_, aggregated) = module.add_op(
+        entry,
+        "std.aggregate",
+        vec![values[0]],
+        vec![plan_ty.clone()],
+        aggregate_attrs,
+        vec![],
+    );
+
+    let mut window_attrs = BTreeMap::new();
+    window_attrs.insert("calls_len".into(), Attr::Int(1));
+    window_attrs.insert("calls.0.func".into(), Attr::Str("row_number".into()));
+    window_attrs.insert("calls.0.partition_len".into(), Attr::Int(1));
+    window_attrs.insert("calls.0.partition.0".into(), Attr::Str("dept".into()));
+    window_attrs.insert("calls.0.order_len".into(), Attr::Int(1));
+    window_attrs.insert("calls.0.order.0.expr".into(), Attr::Str("id".into()));
+    window_attrs.insert("calls.0.order.0.asc".into(), Attr::Bool(true));
+    window_attrs.insert("calls.0.synth_col".into(), Attr::Str("__w0".into()));
+    window_attrs.insert(
+        "calls.0.display".into(),
+        Attr::Str("ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id ASC)".into()),
+    );
+    let (_, windowed) = module.add_op(
+        entry,
+        "std.window",
+        vec![aggregated[0]],
+        vec![plan_ty],
+        window_attrs,
+        vec![],
+    );
+    module.add_op(
+        entry,
+        "std.return",
+        vec![windowed[0]],
+        vec![],
+        BTreeMap::new(),
+        vec![],
+    );
+
+    let plan = ssa_to_plan(&module, windowed[0]).expect("legacy aggregate/window module decodes");
+    assert_eq!(
+        plan,
+        Plan::Window {
+            calls: vec![WindowCall {
+                func: "row_number".into(),
+                arg: None,
+                partition_by: vec![e("dept")],
+                order_by: vec![(e("id"), true)],
+                synth_col: "__w0".into(),
+                display: "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id ASC)".into(),
+            }],
+            input: Box::new(Plan::Aggregate {
+                keys: vec![e("dept")],
+                aggs: vec![
+                    AggCall {
+                        func: "count".into(),
+                        arg: None,
+                        distinct: false,
+                        is_star: true,
+                        display: "COUNT(*)".into(),
+                    },
+                    AggCall {
+                        func: "sum".into(),
+                        arg: Some(e("amount")),
+                        distinct: true,
+                        is_star: false,
+                        display: "SUM(DISTINCT amount)".into(),
+                    },
+                ],
+                input: Box::new(Plan::Values),
+            }),
+        }
+    );
 }

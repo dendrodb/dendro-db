@@ -10,20 +10,21 @@
 //!   Predicates yield `!bool`; other scalar expressions yield
 //!   `Type::Other("expr")`.
 //!
-//! Core positions that are typed in this pass:
+//! Positions that are typed in this pass (P1c-2 core + P1c-3 aggregate/window):
 //!
 //! - `Plan::Filter.pred`, `Plan::Join.on`, `Plan::SemiJoin.key`
 //! - `Plan::Project.exprs`, `Plan::Sort.keys`
+//! - `Plan::Aggregate.keys`, every `AggCall.arg`
+//! - `Plan::Window` call `arg`, `partition_by`, `order_by`
 //!
 //! Unsupported `sqlparser::ast::Expr` variants in those positions are an
 //! explicit [`Unsupported`](plan_to_ssa) error; lowering never falls back to the
 //! opaque `std.expr` op.  `std.expr` remains *readable* by [`ssa_to_plan`] so
 //! modules produced by P1b stay decodable.
 //!
-//! TODO(P1c-3): `Plan::Aggregate.keys`, `AggCall.arg` and `Plan::Window.calls`
-//! still carry `sqlparser` display text in attributes.  They are deliberately
-//! **not** claimed as expression SSA by this pass; do not read the typed core
-//! coverage as "all expressions are SSA".
+//! Aggregate/window operands hold the expressions; attributes only encode
+//! grouping metadata and expression indexes (`expr_layout = "ssa"` marks this
+//! layout).  Attribute-encoded P1b/P1c-2 aggregate/window modules stay readable.
 //!
 //! Text reconstruction for the legacy opaque form is fail-closed: an expression
 //! that cannot be parsed back from `SELECT <text>` with a stable display form is
@@ -46,6 +47,9 @@ use crate::plan::{Plan, ScanVersion, WindowCall};
 
 const PLAN_TYPE: &str = "plan";
 const EXPR_TYPE: &str = "expr";
+/// Marker attribute for typed expression operands on `std.aggregate`/`std.window`.
+/// Its absence means a P1b/P1c-2 module whose expressions live in attributes.
+const SSA_EXPR_LAYOUT: &str = "ssa";
 
 type Attrs = BTreeMap<String, Attr>;
 
@@ -220,17 +224,33 @@ fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> Result<ValueI
         }
         Plan::Aggregate { keys, aggs, input } => {
             let input = lower_plan(module, block, input)?;
+            // Operand order: input, group keys, then one argument per aggregate
+            // that has one.  Attributes record the group boundary and argument
+            // indexes; no expression text is stored.
+            let arg_count = aggs.iter().filter(|agg| agg.arg.is_some()).count();
+            let mut operands = Vec::with_capacity(1 + keys.len() + arg_count);
+            operands.push(input);
+            for key in keys {
+                operands.push(lower_expr(module, block, key, false)?);
+            }
             let mut attrs = Attrs::new();
-            // TODO(P1c-3): aggregate keys/arguments are still display text.
-            put_exprs(&mut attrs, "keys", keys);
-            put_aggs(&mut attrs, aggs);
-            Ok(add_plan_op(
-                module,
-                block,
-                "std.aggregate",
-                vec![input],
-                attrs,
-            ))
+            put_str(&mut attrs, "expr_layout", SSA_EXPR_LAYOUT);
+            put_len(&mut attrs, "keys_len", keys.len());
+            put_len(&mut attrs, "aggs_len", aggs.len());
+            for (index, agg) in aggs.iter().enumerate() {
+                let prefix = format!("aggs.{index}");
+                put_str(&mut attrs, &format!("{prefix}.func"), &agg.func);
+                if let Some(arg) = &agg.arg {
+                    // Index into the variadic expression list (`operands[1..]`).
+                    let arg_index = operands.len() - 1;
+                    operands.push(lower_expr(module, block, arg, false)?);
+                    attrs.insert(format!("{prefix}.arg_index"), Attr::Int(arg_index as i64));
+                }
+                put_bool(&mut attrs, &format!("{prefix}.distinct"), agg.distinct);
+                put_bool(&mut attrs, &format!("{prefix}.is_star"), agg.is_star);
+                put_str(&mut attrs, &format!("{prefix}.display"), &agg.display);
+            }
+            Ok(add_plan_op(module, block, "std.aggregate", operands, attrs))
         }
         Plan::Distinct { input } => {
             let input = lower_plan(module, block, input)?;
@@ -244,10 +264,43 @@ fn lower_plan(module: &mut Module, block: BlockId, plan: &Plan) -> Result<ValueI
         }
         Plan::Window { calls, input } => {
             let input = lower_plan(module, block, input)?;
+            // Operand order per call: optional argument, PARTITION BY
+            // expressions, then ORDER BY expressions.  Attributes record the
+            // per-call counts, argument indexes and ascending flags.
+            let mut operands = vec![input];
             let mut attrs = Attrs::new();
-            // TODO(P1c-3): window calls (including their expressions) are text.
-            put_calls(&mut attrs, calls);
-            Ok(add_plan_op(module, block, "std.window", vec![input], attrs))
+            put_str(&mut attrs, "expr_layout", SSA_EXPR_LAYOUT);
+            put_len(&mut attrs, "calls_len", calls.len());
+            for (index, call) in calls.iter().enumerate() {
+                let prefix = format!("calls.{index}");
+                put_str(&mut attrs, &format!("{prefix}.func"), &call.func);
+                if let Some(arg) = &call.arg {
+                    // Index into the variadic expression list (`operands[1..]`).
+                    let arg_index = operands.len() - 1;
+                    operands.push(lower_expr(module, block, arg, false)?);
+                    attrs.insert(format!("{prefix}.arg_index"), Attr::Int(arg_index as i64));
+                }
+                put_len(
+                    &mut attrs,
+                    &format!("{prefix}.partition_len"),
+                    call.partition_by.len(),
+                );
+                for expr in &call.partition_by {
+                    operands.push(lower_expr(module, block, expr, false)?);
+                }
+                put_len(
+                    &mut attrs,
+                    &format!("{prefix}.order_len"),
+                    call.order_by.len(),
+                );
+                for (j, (expr, asc)) in call.order_by.iter().enumerate() {
+                    operands.push(lower_expr(module, block, expr, false)?);
+                    put_bool(&mut attrs, &format!("{prefix}.order.{j}.asc"), *asc);
+                }
+                put_str(&mut attrs, &format!("{prefix}.synth_col"), &call.synth_col);
+                put_str(&mut attrs, &format!("{prefix}.display"), &call.display);
+            }
+            Ok(add_plan_op(module, block, "std.window", operands, attrs))
         }
         Plan::Cte {
             name,
@@ -905,51 +958,6 @@ fn put_ident_parts(attrs: &mut Attrs, prefix: &str, idents: &[Ident]) {
     }
 }
 
-fn put_aggs(attrs: &mut Attrs, aggs: &[AggCall]) {
-    put_len(attrs, "aggs_len", aggs.len());
-    for (index, agg) in aggs.iter().enumerate() {
-        let prefix = format!("aggs.{index}");
-        put_str(attrs, &format!("{prefix}.func"), &agg.func);
-        if let Some(arg) = &agg.arg {
-            put_str(attrs, &format!("{prefix}.arg"), arg.to_string());
-        }
-        put_bool(attrs, &format!("{prefix}.distinct"), agg.distinct);
-        put_bool(attrs, &format!("{prefix}.is_star"), agg.is_star);
-        put_str(attrs, &format!("{prefix}.display"), &agg.display);
-    }
-}
-
-fn put_calls(attrs: &mut Attrs, calls: &[WindowCall]) {
-    put_len(attrs, "calls_len", calls.len());
-    for (index, call) in calls.iter().enumerate() {
-        let prefix = format!("calls.{index}");
-        put_str(attrs, &format!("{prefix}.func"), &call.func);
-        if let Some(arg) = &call.arg {
-            put_str(attrs, &format!("{prefix}.arg"), arg.to_string());
-        }
-        let partition = format!("{prefix}.partition");
-        put_len(attrs, &format!("{partition}_len"), call.partition_by.len());
-        for (j, expr) in call.partition_by.iter().enumerate() {
-            put_str(attrs, &format!("{partition}.{j}"), expr.to_string());
-        }
-        let order = format!("{prefix}.order");
-        put_len(attrs, &format!("{order}_len"), call.order_by.len());
-        for (j, (expr, asc)) in call.order_by.iter().enumerate() {
-            put_str(attrs, &format!("{order}.{j}.expr"), expr.to_string());
-            put_bool(attrs, &format!("{order}.{j}.asc"), *asc);
-        }
-        put_str(attrs, &format!("{prefix}.synth_col"), &call.synth_col);
-        put_str(attrs, &format!("{prefix}.display"), &call.display);
-    }
-}
-
-fn put_exprs(attrs: &mut Attrs, prefix: &str, exprs: &[Expr]) {
-    put_len(attrs, &format!("{prefix}_len"), exprs.len());
-    for (index, expr) in exprs.iter().enumerate() {
-        put_str(attrs, &format!("{prefix}.{index}"), expr.to_string());
-    }
-}
-
 fn put_strings(attrs: &mut Attrs, prefix: &str, values: &[String]) {
     put_len(attrs, &format!("{prefix}_len"), values.len());
     for (index, value) in values.iter().enumerate() {
@@ -1064,11 +1072,20 @@ fn decode_plan_inner(
             })
         }
         "std.aggregate" => {
-            expect_operands(op, 1)?;
+            if op.operands.is_empty() {
+                return Err("unsupported `std.aggregate`: missing input operand".to_string());
+            }
             let input = Box::new(decode_plan(module, op.operands[0], visiting)?);
-            let keys = decode_exprs(op, "keys")?;
-            let aggs = decode_aggs(op)?;
-            Ok(Plan::Aggregate { keys, aggs, input })
+            if has_ssa_expr_layout(op)? {
+                let (keys, aggs) = decode_typed_aggregate(module, op)?;
+                Ok(Plan::Aggregate { keys, aggs, input })
+            } else {
+                // P1b/P1c-2 modules stored keys and aggregate arguments as text.
+                expect_operands(op, 1)?;
+                let keys = decode_exprs(op, "keys")?;
+                let aggs = decode_aggs(op)?;
+                Ok(Plan::Aggregate { keys, aggs, input })
+            }
         }
         "std.distinct" => {
             expect_operands(op, 1)?;
@@ -1076,10 +1093,19 @@ fn decode_plan_inner(
             Ok(Plan::Distinct { input })
         }
         "std.window" => {
-            expect_operands(op, 1)?;
+            if op.operands.is_empty() {
+                return Err("unsupported `std.window`: missing input operand".to_string());
+            }
             let input = Box::new(decode_plan(module, op.operands[0], visiting)?);
-            let calls = decode_calls(op)?;
-            Ok(Plan::Window { calls, input })
+            if has_ssa_expr_layout(op)? {
+                let calls = decode_typed_window(module, op)?;
+                Ok(Plan::Window { calls, input })
+            } else {
+                // P1b/P1c-2 modules stored window expressions as text.
+                expect_operands(op, 1)?;
+                let calls = decode_calls(op)?;
+                Ok(Plan::Window { calls, input })
+            }
         }
         "std.cte" => {
             expect_operands(op, 2)?;
@@ -1254,6 +1280,166 @@ fn decode_calls(op: &Operation) -> Result<Vec<WindowCall>, String> {
         });
     }
     Ok(calls)
+}
+
+/// Decode a typed `std.aggregate` (P1c-3): keys then aggregate arguments are
+/// SSA operands; `aggs.<i>.arg_index` locates each argument in that list.
+fn decode_typed_aggregate(
+    module: &Module,
+    op: &Operation,
+) -> Result<(Vec<Expr>, Vec<AggCall>), String> {
+    let keys_len = get_len(op, "keys_len")?;
+    let aggs_len = get_len(op, "aggs_len")?;
+    let mut keys = Vec::with_capacity(keys_len);
+    for index in 0..keys_len {
+        keys.push(decode_expr_operand(
+            module,
+            operand_at(op, 1 + index)?,
+            false,
+        )?);
+    }
+    let mut next_index = keys_len;
+    let mut aggs = Vec::with_capacity(aggs_len);
+    for index in 0..aggs_len {
+        let prefix = format!("aggs.{index}");
+        let func = get_str(op, &format!("{prefix}.func"))?.to_string();
+        let arg = match get_opt_int(op, &format!("{prefix}.arg_index"))? {
+            None => None,
+            Some(raw) => {
+                let arg_index = relative_index(op, raw)?;
+                if arg_index != next_index {
+                    return Err(format!(
+                        "unsupported `std.aggregate`: argument index {arg_index} for \
+                         `{prefix}` is out of order (expected {next_index})"
+                    ));
+                }
+                next_index += 1;
+                Some(decode_expr_operand(
+                    module,
+                    operand_at(op, 1 + arg_index)?,
+                    false,
+                )?)
+            }
+        };
+        let distinct = get_bool(op, &format!("{prefix}.distinct"))?;
+        let is_star = get_bool(op, &format!("{prefix}.is_star"))?;
+        let display = get_str(op, &format!("{prefix}.display"))?.to_string();
+        aggs.push(AggCall {
+            func,
+            arg,
+            distinct,
+            is_star,
+            display,
+        });
+    }
+    let expected = 1 + next_index;
+    if op.operands.len() != expected {
+        return Err(format!(
+            "unsupported `std.aggregate`: {} operands but typed layout uses {expected}",
+            op.operands.len()
+        ));
+    }
+    Ok((keys, aggs))
+}
+
+/// Decode a typed `std.window` (P1c-3): per call the optional argument,
+/// PARTITION BY expressions and ORDER BY expressions are SSA operands.
+fn decode_typed_window(module: &Module, op: &Operation) -> Result<Vec<WindowCall>, String> {
+    let calls_len = get_len(op, "calls_len")?;
+    let mut next_index = 0usize;
+    let mut calls = Vec::with_capacity(calls_len);
+    for index in 0..calls_len {
+        let prefix = format!("calls.{index}");
+        let func = get_str(op, &format!("{prefix}.func"))?.to_string();
+        let arg = match get_opt_int(op, &format!("{prefix}.arg_index"))? {
+            None => None,
+            Some(raw) => {
+                let arg_index = relative_index(op, raw)?;
+                if arg_index != next_index {
+                    return Err(format!(
+                        "unsupported `std.window`: argument index {arg_index} for \
+                         `{prefix}` is out of order (expected {next_index})"
+                    ));
+                }
+                next_index += 1;
+                Some(decode_expr_operand(
+                    module,
+                    operand_at(op, 1 + arg_index)?,
+                    false,
+                )?)
+            }
+        };
+        let partition_len = get_len(op, &format!("{prefix}.partition_len"))?;
+        let mut partition_by = Vec::with_capacity(partition_len);
+        for _ in 0..partition_len {
+            partition_by.push(decode_expr_operand(
+                module,
+                operand_at(op, 1 + next_index)?,
+                false,
+            )?);
+            next_index += 1;
+        }
+        let order_len = get_len(op, &format!("{prefix}.order_len"))?;
+        let mut order_by = Vec::with_capacity(order_len);
+        for j in 0..order_len {
+            let expr = decode_expr_operand(module, operand_at(op, 1 + next_index)?, false)?;
+            next_index += 1;
+            let asc = get_bool(op, &format!("{prefix}.order.{j}.asc"))?;
+            order_by.push((expr, asc));
+        }
+        let synth_col = get_str(op, &format!("{prefix}.synth_col"))?.to_string();
+        let display = get_str(op, &format!("{prefix}.display"))?.to_string();
+        calls.push(WindowCall {
+            func,
+            arg,
+            partition_by,
+            order_by,
+            synth_col,
+            display,
+        });
+    }
+    let expected = 1 + next_index;
+    if op.operands.len() != expected {
+        return Err(format!(
+            "unsupported `std.window`: {} operands but typed layout uses {expected}",
+            op.operands.len()
+        ));
+    }
+    Ok(calls)
+}
+
+/// Typed expression layout marker (`expr_layout = "ssa"`).  Its absence selects
+/// the attribute-encoded P1b/P1c-2 decoding path.
+fn has_ssa_expr_layout(op: &Operation) -> Result<bool, String> {
+    match op.attrs.get("expr_layout") {
+        None => Ok(false),
+        Some(Attr::Str(value)) if value == SSA_EXPR_LAYOUT => Ok(true),
+        Some(other) => Err(format!(
+            "unsupported attribute `expr_layout` on `{}`: expected \"{SSA_EXPR_LAYOUT}\", got {other:?}",
+            op.name
+        )),
+    }
+}
+
+/// Operand at `index`, with a uniform error for truncated typed layouts.
+fn operand_at(op: &Operation, index: usize) -> Result<ValueId, String> {
+    op.operands.get(index).copied().ok_or_else(|| {
+        format!(
+            "unsupported `{}`: missing operand {index} (has {})",
+            op.name,
+            op.operands.len()
+        )
+    })
+}
+
+/// Non-negative expression index into an operation's variadic operand list.
+fn relative_index(op: &Operation, raw: i64) -> Result<usize, String> {
+    usize::try_from(raw).map_err(|_| {
+        format!(
+            "unsupported negative expression index {raw} on `{}`",
+            op.name
+        )
+    })
 }
 
 /// Legacy P1b helper: decode a `prefix.<i>` list of expression display texts.
@@ -1755,15 +1941,15 @@ fn expect_operands(op: &Operation, count: usize) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Legacy expression text reconstruction (std.expr / aggregate / window attrs)
+// Legacy expression text reconstruction (P1b/P1c-2 modules)
 // ---------------------------------------------------------------------------
 
 /// Parse an opaque expression text back into `sqlparser::ast::Expr`.
 ///
-/// Used only for legacy `std.expr` operands and the still-textual
-/// aggregate/window attributes (TODO P1c-3).  The display form is re-checked
-/// after parsing: if sqlparser would render the reparsed AST differently, the
-/// text is not a lossless representation and an explicit error is returned.
+/// Used only for legacy `std.expr` operands and attribute-encoded P1b/P1c-2
+/// aggregate/window modules.  The display form is re-checked after parsing: if
+/// sqlparser would render the reparsed AST differently, the text is not a
+/// lossless representation and an explicit error is returned.
 pub fn expr_from_text(text: &str) -> Result<Expr, String> {
     let sql = format!("SELECT {text}");
     let mut statements = crate::parse_batch(&sql, SqlDialect::Pg).map_err(|e| {

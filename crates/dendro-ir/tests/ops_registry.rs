@@ -10,10 +10,12 @@ fn plan() -> Type {
     Type::Other("plan".to_string())
 }
 
-/// P1b/P1c-2 (`dendro-sql/src/ssa_bridge.rs`) op names and arity.
+/// P1b/P1c-2/P1c-3 (`dendro-sql/src/ssa_bridge.rs`) op names and arity.
 ///
-/// `usize::MAX` marks a variadic port: project expressions and sort keys are
-/// SSA operands after the input since P1c-2, so only their minimum is fixed.
+/// `usize::MAX` marks a variadic port: project expressions, sort keys,
+/// aggregate keys/arguments and window arguments/partition/order expressions
+/// are SSA operands after the input since P1c-2/P1c-3, so only their minimum is
+/// fixed.
 #[test]
 fn registry_covers_p1b_ops_with_expected_arity() {
     let expected: [(&str, usize, usize, usize); 16] = [
@@ -21,9 +23,9 @@ fn registry_covers_p1b_ops_with_expected_arity() {
         ("std.filter", 2, 2, 1),
         ("std.join", 3, 3, 1),
         ("std.semi_join", 3, 3, 1),
-        ("std.aggregate", 1, 1, 1),
+        ("std.aggregate", 1, usize::MAX, 1),
         ("std.distinct", 1, 1, 1),
-        ("std.window", 1, 1, 1),
+        ("std.window", 1, usize::MAX, 1),
         ("std.cte", 2, 2, 1),
         ("std.subquery_scan", 1, 1, 1),
         ("std.iterative_scan", 2, 2, 1),

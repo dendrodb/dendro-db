@@ -34,9 +34,12 @@
 // between/like/nested).  `std.expr` stays registered for reading modules
 // produced by P1b; typed lowering never emits it.
 //
-// TODO(P1c-3): `std.aggregate` keys/agg args and `std.window` calls still carry
-// `sqlparser` display text in attributes.  They are intentionally *not* claimed
-// as expression SSA yet.
+// P1c-3 extends the same typed expression SSA to `std.aggregate` (GROUP BY keys
+// and aggregate arguments) and `std.window` (call arguments, PARTITION BY and
+// ORDER BY keys).  The operands after `input` are the expressions; attributes
+// only carry grouping metadata and expression *indexes*, never expression text.
+// `expr_layout = "ssa"` marks the typed layout so P1b/P1c-2 attribute-encoded
+// modules remain decodable (see `dendro-sql/src/ssa_bridge.rs`).
 
 // ---------------------------------------------------------------------------
 // Constraint declarations (verifier match keys)
@@ -95,10 +98,16 @@ def Std_SemiJoin : Std_Op<"std.semi_join", [Pure]> {
 }
 
 def Std_Aggregate : Std_Op<"std.aggregate", [Pure]> {
-  let arguments = (ins Plan:$input);
+  // P1c-3: operands after `input` are `keys_len` group-key expressions
+  // followed by one expression per aggregate argument, in `aggs.<i>` order.
+  // Attributes: expr_layout = "ssa", keys_len, aggs_len, and per aggregate
+  //   aggs.<i>.func / .distinct / .is_star / .display,
+  //   aggs.<i>.arg_index = operand index of the argument (absent = COUNT(*)-
+  //   like call with no argument).
+  let arguments = (ins Plan:$input, Variadic<AnyOf<Expr, Bool>>:$exprs);
   let results = (outs Plan:$result);
   let portability = "standard";
-  let assemblyFormat = "$input attr-dict `:` type($result)";
+  let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
 }
 
 def Std_Distinct : Std_Op<"std.distinct", [Pure]> {
@@ -109,10 +118,16 @@ def Std_Distinct : Std_Op<"std.distinct", [Pure]> {
 }
 
 def Std_Window : Std_Op<"std.window", [Pure]> {
-  let arguments = (ins Plan:$input);
+  // P1c-3: operands after `input` are, per call in order: the optional call
+  // argument, then `partition_len` PARTITION BY expressions, then `order_len`
+  // ORDER BY expressions.  Attributes: expr_layout = "ssa", calls_len, and per
+  // call calls.<i>.func / .synth_col / .display, calls.<i>.arg_index (absent =
+  // no argument), calls.<i>.partition_len, calls.<i>.order_len and
+  // calls.<i>.order.<j>.asc.
+  let arguments = (ins Plan:$input, Variadic<AnyOf<Expr, Bool>>:$exprs);
   let results = (outs Plan:$result);
   let portability = "standard";
-  let assemblyFormat = "$input attr-dict `:` type($result)";
+  let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
 }
 
 def Std_Cte : Std_Op<"std.cte", [Pure]> {

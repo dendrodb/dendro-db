@@ -3,12 +3,12 @@
 // Source of truth: `crates/dendro-ir/ops/*.td`.  Regenerate after every
 // definition change; `regen-ops --check` (run by the test suite) fails on drift.
 //
-// source_hash: 0xea4473e8
-//   ops/std.td: 0xc8cec3d5
+// source_hash: 0xb7bae9d4
+//   ops/std.td: 0xffee1781
 
 use crate::ops::{Constraint, OpInfo, Port, Portability, Trait};
 
-pub const SOURCE_HASH: u32 = 0xea4473e8;
+pub const SOURCE_HASH: u32 = 0xb7bae9d4;
 
 // Layout is owned by the generator so `--check` can compare bytes exactly.
 #[rustfmt::skip]
@@ -17,13 +17,14 @@ pub static OPS: &[OpInfo] = &[
         name: "std.aggregate",
         operands: &[
             Port { name: "input", constraint: Constraint::Plan, variadic: false, optional: false },
+            Port { name: "exprs", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
         ],
         results: &[
             Port { name: "result", constraint: Constraint::Plan, variadic: false, optional: false },
         ],
         traits: &[Trait::Pure],
         portability: Portability::Standard,
-        assembly_format: "$input attr-dict `:` type($result)",
+        assembly_format: "$input `,` $exprs attr-dict `:` type($result)",
     },
     OpInfo {
         name: "std.between",
@@ -397,13 +398,14 @@ pub static OPS: &[OpInfo] = &[
         name: "std.window",
         operands: &[
             Port { name: "input", constraint: Constraint::Plan, variadic: false, optional: false },
+            Port { name: "exprs", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
         ],
         results: &[
             Port { name: "result", constraint: Constraint::Plan, variadic: false, optional: false },
         ],
         traits: &[Trait::Pure],
         portability: Portability::Standard,
-        assembly_format: "$input attr-dict `:` type($result)",
+        assembly_format: "$input `,` $exprs attr-dict `:` type($result)",
     },
     OpInfo {
         name: "std.yield",
