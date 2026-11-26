@@ -346,6 +346,11 @@ pub struct MigrationReport {
 v1 现状：`Plan` enum + `StatementIr` + `sqlparser::ast::Expr`；重写链是 `&mut Plan` 的就地重写；
 文本 `dendro.ir v1` 用于打印/compare。v2 分阶段替换，**不一次性重写**：
 
+> **实施状态（2026-11-26，P1a）**：`crates/dendro-ir` 已落地核心 SSA 数据模型、
+> 保守 verifier、MLIR-like pretty 与 S-expression canonical 的 print/parse/round-trip
+> （4 个测试）。P1a parser 只接受单 block、无嵌套 region；多 block/递归 CTE 的 parse、
+> `Plan ↔ SSA` 转换、能力表/legalization 仍在后续阶段。
+
 - **P0（设计/盘点）**：本文 + 现有 `Plan` 全部变体到 std Op 的映射表；target 能力表初稿。
 - **P1（核心 SSA）**：`Module/Region/Block/Operation/Value`、std dialect、builder、verifier、
   文本 printer/parser；实现 `Plan -> SSA -> Plan` 双向转换，现有 21+ 测试与 golden 全绿。

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/dendro-ir",
     "crates/dendro-parse",
     "crates/dendro-sql",
     "crates/dendro-core",
@@ -19,6 +20,7 @@ license = "Apache-2.0"
 authors = ["dendro contributors"]
 
 [workspace.dependencies]
+dendro-ir = { path = "crates/dendro-ir" }
 dendro-sql = { path = "crates/dendro-sql" }
 dendro-core = { path = "crates/dendro-core" }
 dendro-columnar = { path = "crates/dendro-columnar" }

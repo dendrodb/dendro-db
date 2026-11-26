@@ -1,0 +1,11 @@
+[package]
+name = "dendro-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dendro IR v2: MLIR/LLVM-style SSA core for SQL (IO-free; no sqlparser/engine deps)"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]

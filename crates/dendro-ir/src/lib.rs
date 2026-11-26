@@ -1,0 +1,20 @@
+//! Dendro IR v2: MLIR/LLVM-style SSA core for SQL.
+//!
+//! Independent, IO-free crate.  It does not depend on dendro-sql, dendro-core,
+//! dendro-parse or sqlparser; the dependency arrow is
+//! `dialect AST -> dendro-sql lowering -> dendro-ir`.
+//!
+//! Design and migration plan: `docs/DESIGN-ir-v2-ssa.md`.
+
+pub mod model;
+pub mod text;
+pub mod verify;
+
+pub use model::{
+    Attr, Block, BlockId, ColumnType, FuncId, Function, Module, OpId, Operation, Region, RegionId,
+    RelType, Span, Type, Value, ValueDef, ValueId,
+};
+pub use verify::{verify, VerifyError};
+
+/// Convenience type used by builders/parsers; not a stable wire format.
+pub type Result<T> = std::result::Result<T, String>;
