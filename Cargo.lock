@@ -1015,6 +1015,7 @@ name = "dendro-sql"
 version = "0.1.0"
 dependencies = [
  "dendro-ir",
+ "dendro-parse",
  "serde",
  "serde_json",
  "sqlparser",

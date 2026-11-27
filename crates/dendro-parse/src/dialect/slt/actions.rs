@@ -1306,7 +1306,16 @@ pub fn apply(rule: i32, rhs: &mut [Val], aux: &mut Aux) -> Result<Val, ParseErro
         r::R_expr_27 | r::R_expr_28 | r::R_expr_29 | r::R_expr_30 => {
             // IS / IS NOT [DISTINCT FROM]：binaryToUnaryIfNull 语义
             let l = rhs[0].take_expr();
-            let r2 = rhs[if rule == r::R_expr_27 || rule == r::R_expr_28 { 2 } else { 3 }].take_expr();
+            // 右操作数位置随产生式而变（expr 是最后一个 rhs）：
+            // IS expr=2 / IS NOT expr=3 / IS NOT DISTINCT FROM expr=5 /
+            // IS DISTINCT FROM expr=4。
+            let right_at = match rule {
+                r::R_expr_27 => 2,
+                r::R_expr_28 => 3,
+                r::R_expr_29 => 5,
+                _ => 4,
+            };
+            let r2 = rhs[right_at].take_expr();
             let isnot = matches!(rule, r::R_expr_28 | r::R_expr_30);
             let span = Span::merge(l.span, r2.span);
             let op = if isnot { EOp::Isnot } else { EOp::Is };

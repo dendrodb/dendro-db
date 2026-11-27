@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 dendro-ir = { workspace = true }
+dendro-parse = { workspace = true }
 sqlparser = { workspace = true }
 thiserror = { workspace = true }
 # rc：Catalog IR 的 ValueTypeBinding 以 Arc<ValueType> 共享定义（build 期解析完，不留名字）

@@ -21,6 +21,7 @@ authors = ["dendro contributors"]
 
 [workspace.dependencies]
 dendro-ir = { path = "crates/dendro-ir" }
+dendro-parse = { path = "crates/dendro-parse" }
 dendro-sql = { path = "crates/dendro-sql" }
 dendro-core = { path = "crates/dendro-core" }
 dendro-columnar = { path = "crates/dendro-columnar" }
