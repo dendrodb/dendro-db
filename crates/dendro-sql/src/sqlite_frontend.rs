@@ -1,15 +1,20 @@
 //! SQLite frontend lowering: `dendro-parse` sltAST → `dendro-ir` SSA.
 //!
-//! This is IR v2 P3a (see `docs/PLAN-ir-v2-p1b-p4.md`): a **direct** lowering
-//! of the grammar-owned SQLite AST into SSA.  It deliberately does not go
-//! through `sqlparser`; the legacy `parse_batch` + [`crate::plan::build_plan`]
+//! This is IR v2 P3a/P3b (see `docs/PLAN-ir-v2-p1b-p4.md`): a **direct**
+//! lowering of the grammar-owned SQLite AST into SSA.  It deliberately does not
+//! go through `sqlparser`; the legacy `parse_batch` + [`crate::plan::build_plan`]
 //! path stays the default and is only used by differential tests.
 //!
 //! Supported subset (single `SELECT` statement):
 //!
-//! - one table in `FROM` (name and/or alias, no joins, no subqueries,
-//!   no table-valued functions, no `INDEXED BY` / `NOT INDEXED`,
-//!   no database qualifier);
+//! - one or more `FROM` items (name and/or alias) combined left-deep into
+//!   `std.join`; comma / `CROSS` / `INNER` / bare `JOIN` and `LEFT [OUTER]`
+//!   are supported.  `ON` lowers through the expression subset below; joins
+//!   without an `ON` constraint (comma, `CROSS`, plain `JOIN`) use a
+//!   `std.const true : !bool` predicate.  No subqueries, table-valued
+//!   functions, `INDEXED BY` / `NOT INDEXED` or database qualifiers;
+//! - `SELECT [DISTINCT]` (`ALL` is the same as no quantifier) lowering to
+//!   `std.distinct` above the projection, matching the v1 `build_plan` order;
 //! - `SELECT *`, plain columns, `AS` aliases and simple expression
 //!   projections;
 //! - `WHERE` with columns (optionally table-qualified), integer/float/string/
@@ -19,10 +24,16 @@
 //! - `ORDER BY … [ASC|DESC]` and integer `LIMIT`/`OFFSET`;
 //! - `SELECT` without `FROM` (constant query) lowers to `std.values`.
 //!
-//! Everything else (joins, aggregate/`GROUP BY`/`HAVING`, windows, `DISTINCT`,
-//! compound selects, CTEs, subqueries, DML/DDL, `CASE`, `CAST`, bind
-//! parameters, `LIKE`/`GLOB`/…, `NULLS FIRST/LAST`) is an explicit
-//! `Unsupported` error with source position — never a silent approximation.
+//! Everything else (`RIGHT`/`FULL`/`NATURAL` joins, `JOIN … USING`, aggregate/
+//! `GROUP BY`/`HAVING`, windows, compound selects, CTEs, subqueries, DML/DDL,
+//! `CASE`, `CAST`, bind parameters, `LIKE`/`GLOB`/…, `NULLS FIRST/LAST`) is an
+//! explicit `Unsupported` error with source position — never a silent
+//! approximation.
+//!
+//! Note on `FROM` items: `sltAST` stores `jointype` on the *left* item of each
+//! join edge (`items[k].jointype` describes how `k` joins to `k + 1`), while
+//! the `ON` / `USING` constraint is attached to the right item.  The lowering
+//! below follows that layout; see `crates/dendro-parse/tests/roundtrip.rs`.
 //!
 //! Known AST limitations (inherited from sltAST, not introduced here):
 //! identifier quote style is not represented (tokens carry dequoted text), so
@@ -33,7 +44,9 @@ use std::collections::BTreeMap;
 
 use dendro_ir::{Attr, BlockId, Module, Type, ValueId};
 use dendro_parse::dialect::slt;
-use dendro_parse::dialect::slt::ast::{EOp, Expr, ExprList, Select, SltCmd, SortDir, SrcItem};
+use dendro_parse::dialect::slt::ast::{
+    EOp, Expr, ExprList, JoinFlags, Select, SltCmd, SortDir, SrcItem, SrcList,
+};
 use dendro_parse::Span;
 
 type Attrs = BTreeMap<String, Attr>;
@@ -84,7 +97,7 @@ pub fn parse_sqlite_to_ssa(sql: &str) -> Result<(Module, ValueId), String> {
         SltCmd::Select(select) => select,
         other => {
             return Err(format!(
-                "unsupported SQLite statement `{}`: P3a only lowers a single SELECT",
+                "unsupported SQLite statement `{}`: the SQLite frontend only lowers a single SELECT",
                 command_kind(other)
             ))
         }
@@ -149,18 +162,7 @@ fn lower_select(module: &mut Module, block: BlockId, select: &Select) -> Result<
 
     let mut input = match &select.from {
         None => add_plan_op(module, block, "std.values", Vec::new(), Attrs::new()),
-        Some(src) => {
-            if src.items.len() != 1 {
-                return Err(unsupported(
-                    select.span,
-                    format!(
-                        "JOIN / multiple FROM tables ({} references; P3a supports exactly one)",
-                        src.items.len()
-                    ),
-                ));
-            }
-            lower_scan(module, block, &src.items[0])?
-        }
+        Some(src) => lower_from(module, block, src)?,
     };
 
     if let Some(pred) = &select.where_ {
@@ -200,6 +202,12 @@ fn lower_select(module: &mut Module, block: BlockId, select: &Select) -> Result<
     put_bool(&mut attrs, "wildcard", wildcard);
     put_len(&mut attrs, "prefixes_len", 0);
     input = add_plan_op(module, block, "std.project", operands, attrs);
+
+    // SELECT DISTINCT sits above the projection in the v1 plan
+    // (`build_plan`); `ALL` carries no quantifier in the plan.
+    if select.distinct == Some(true) {
+        input = add_plan_op(module, block, "std.distinct", vec![input], Attrs::new());
+    }
 
     // ORDER BY.  `NULLS FIRST/LAST` is rejected instead of silently dropped
     // (the v1 `Plan::Sort` shape has no slot for it).
@@ -281,9 +289,6 @@ fn reject_unsupported_clauses(select: &Select) -> Result<(), String> {
     if select.values.is_some() {
         return Err(unsupported(select.span, "VALUES query"));
     }
-    if select.distinct.is_some() {
-        return Err(unsupported(select.span, "SELECT DISTINCT/ALL"));
-    }
     if select.group_by.is_some() {
         return Err(unsupported(select.span, "GROUP BY"));
     }
@@ -296,6 +301,92 @@ fn reject_unsupported_clauses(select: &Select) -> Result<(), String> {
     Ok(())
 }
 
+/// Build the `FROM` subtree as a left-deep join chain.
+///
+/// `sltAST` stores the join kind on the left item of each edge and the
+/// `ON`/`USING` constraint on the right item, so edge `k -> k + 1` is
+/// described by `items[k].jointype` and `items[k + 1].on/using`.
+fn lower_from(module: &mut Module, block: BlockId, src: &SrcList) -> Result<ValueId, String> {
+    let mut items = src.items.iter();
+    let first = items
+        .next()
+        .ok_or_else(|| "malformed SQLite AST: empty FROM list".to_string())?;
+    let mut input = lower_scan(module, block, first)?;
+    let mut previous = first;
+    for item in items {
+        let (kind, on) = lower_join(module, block, previous, item)?;
+        let right = lower_scan(module, block, item)?;
+        let mut attrs = Attrs::new();
+        put_str(&mut attrs, "kind", kind);
+        input = add_plan_op(
+            module,
+            block,
+            "std.join",
+            vec![input, right, on],
+            attrs,
+        );
+        previous = item;
+    }
+    Ok(input)
+}
+
+/// Lower one join edge. Returns the v1 `Plan::Join` kind (`inner`/`left`) and
+/// the `ON` predicate value.
+fn lower_join(
+    module: &mut Module,
+    block: BlockId,
+    left: &SrcItem,
+    right: &SrcItem,
+) -> Result<(&'static str, ValueId), String> {
+    let flags = left.jointype.0;
+    let span = right
+        .table
+        .as_ref()
+        .map(|table| table.span)
+        .unwrap_or(Span::START);
+
+    if flags & JoinFlags::NATURAL != 0 {
+        return Err(unsupported(span, "NATURAL JOIN"));
+    }
+    if flags & JoinFlags::RIGHT != 0 {
+        return Err(unsupported(span, "RIGHT/FULL OUTER JOIN"));
+    }
+    if flags & JoinFlags::OUTER != 0 && flags & JoinFlags::LEFT == 0 {
+        return Err(unsupported(span, "OUTER JOIN without LEFT"));
+    }
+    let known = JoinFlags::INNER | JoinFlags::CROSS | JoinFlags::LEFT | JoinFlags::OUTER;
+    if flags & !known != 0 {
+        return Err(unsupported(
+            span,
+            format!("unrecognized JOIN flags 0x{flags:x}"),
+        ));
+    }
+    if right.on.is_some() && right.using.is_some() {
+        return Err(format!(
+            "malformed SQLite AST: join with both ON and USING at {span}"
+        ));
+    }
+    if let Some(using) = &right.using {
+        let span = using.items.first().map(|id| id.span).unwrap_or(span);
+        return Err(unsupported(
+            span,
+            "JOIN ... USING (not aligned with the v1 Plan shape)",
+        ));
+    }
+
+    let kind = if flags & JoinFlags::LEFT != 0 {
+        "left"
+    } else {
+        "inner"
+    };
+    let on = match &right.on {
+        Some(expr) => lower_expr(module, block, expr, true)?,
+        // Comma / CROSS / bare JOIN: every row pair matches.
+        None => add_bool_const(module, block, true),
+    };
+    Ok((kind, on))
+}
+
 fn lower_scan(module: &mut Module, block: BlockId, item: &SrcItem) -> Result<ValueId, String> {
     if item.select.is_some() {
         let span = item
@@ -304,15 +395,6 @@ fn lower_scan(module: &mut Module, block: BlockId, item: &SrcItem) -> Result<Val
             .map(|select| select.span)
             .unwrap_or(Span::START);
         return Err(unsupported(span, "subquery in FROM"));
-    }
-    if item.on.is_some() || item.using.is_some() || item.jointype.0 != 0 {
-        return Err(unsupported(
-            item.table
-                .as_ref()
-                .map(|table| table.span)
-                .unwrap_or(Span::START),
-            "JOIN (P3a supports a single table)",
-        ));
     }
     if item.func_args.is_some() {
         return Err(unsupported(
@@ -993,6 +1075,16 @@ fn add_literal(
         put_str(&mut attrs, "value", value);
     }
     add_expr_op(module, block, "std.literal", Vec::new(), attrs, ty)
+}
+
+/// Boolean true constant used as the `ON` predicate of unconstrained joins
+/// (comma, `CROSS JOIN`, bare `JOIN`).  Lowered as `std.const` because there is
+/// no SQL text behind it (unlike `std.literal`).
+fn add_bool_const(module: &mut Module, block: BlockId, value: bool) -> ValueId {
+    let mut attrs = Attrs::new();
+    put_str(&mut attrs, "kind", "bool");
+    put_str(&mut attrs, "value", if value { "true" } else { "false" });
+    add_expr_op(module, block, "std.const", Vec::new(), attrs, Type::Bool)
 }
 
 fn put_len(attrs: &mut Attrs, key: &str, len: usize) {
