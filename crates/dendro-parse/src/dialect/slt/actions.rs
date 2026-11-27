@@ -1168,25 +1168,38 @@ pub fn apply(rule: i32, rhs: &mut [Val], aux: &mut Aux) -> Result<Val, ParseErro
         }
         r::R_expr_8 | r::R_expr_9 | r::R_expr_10 | r::R_expr_11 | r::R_expr_12 | r::R_expr_13 => {
             // 函数调用族 {sqlite3ExprFunction(Y,&X,D) [+OrderBy] [+WindowAttach] / STAR}
+            //
+            // `R_expr_9`/`R_expr_12` 是 `... exprlist ORDER BY sortlist ...`：
+            // RHS 里有 **两个** ExprList，第二个才是 sortlist。旧实现靠
+            // `sorter_ref` 区分，但 sortlist 动作从不置该位，于是 sortlist
+            // 覆盖了参数表（`sum(x ORDER BY y)` 变成 `sum(y)`）。这里按规则号
+            // 取列表，并给 sortlist 项标记 sorter_ref（函数内 ORDER BY 口径）。
             let fn_tok = rhs[0].take_tok();
             let fname = sstr_of(&fn_tok, aux);
-            let mut args: Option<ExprList> = None;
-            let mut order: Option<ExprList> = None;
             let mut distinct = false;
-            for (i, v) in rhs.iter().enumerate() {
-                match v {
-                    Val::ExprList(l) => {
-                        if l.items.iter().any(|it| it.sorter_ref) {
-                            order = Some(l.clone());
-                        } else {
-                            args = Some(l.clone());
-                        }
-                    }
-                    Val::Int(n) if *n == 1 => distinct = true,
-                    _ => {}
+            for v in rhs.iter() {
+                if matches!(v, Val::Int(n) if *n == 1) {
+                    distinct = true;
                 }
-                let _ = i;
             }
+            let mut lists: Vec<ExprList> = rhs
+                .iter()
+                .filter_map(|v| match v {
+                    Val::ExprList(l) => Some(l.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut order = if matches!(rule, r::R_expr_9 | r::R_expr_12) {
+                lists.pop()
+            } else {
+                None
+            };
+            if let Some(order) = &mut order {
+                for item in &mut order.items {
+                    item.sorter_ref = true;
+                }
+            }
+            let args = lists.into_iter().next();
             let span = fname.span;
             let mut e = Expr::leaf(EOp::Function, span).with_tok(fname);
             match (args, order) {
@@ -1199,6 +1212,13 @@ pub fn apply(rule: i32, rhs: &mut [Val], aux: &mut Aux) -> Result<Val, ParseErro
             }
             if distinct {
                 e.distinct = true;
+            }
+            // `f(*)`（count(*)/sum(*) 等）：sqlite3 在 Expr 上置 EP_Star；
+            // num 是 op 专属标志袋（RAISE 用 OE 码），这里记 1 = star。
+            // 该信息无法从空 exprlist 推出（`count()` 与 `count(*)` 同为
+            // 空参数），必须在语法动作里保留。
+            if matches!(rule, r::R_expr_10 | r::R_expr_13) {
+                e.num = Some(1);
             }
             // filter/over 挂载（filter_over 值在右端）
             let last = rhs.last().unwrap();
@@ -2039,16 +2059,18 @@ pub fn apply(rule: i32, rhs: &mut [Val], aux: &mut Aux) -> Result<Val, ParseErro
         }
         r::R_window_clause_1 => Ok(rhs[1].take()),
         r::R_filter_over_1 | r::R_filter_over_2 | r::R_filter_over_3 => {
-            // filter_clause over_clause / over_clause / filter_clause
-            let mut filter = None;
-            let mut over = None;
-            match rule {
-                r::R_filter_over_1 => {
-                    filter = take_opt_boxed_expr(&mut rhs[0]);
-                    over = take_opt_window(rhs[1].take());
-                }
-                r::R_filter_over_2 => over = take_opt_window(rhs[0].take()),
-                _ => filter = take_opt_boxed_expr(&mut rhs[0]),
+            // filter_clause 与 over_clause 都以 FilterOver 信封返回：
+            //   filter_clause => FilterOver(Some(filter), None)
+            //   over_clause   => FilterOver(None, Some(over))
+            // 旧实现把信封当裸 Expr 传给 take_opt_boxed_expr → panic；
+            // 这里先拆信封，再按规则号补第二个分量。
+            let (filter, mut over) = match rhs[0].take() {
+                Val::FilterOver(filter, over) => (filter, over),
+                Val::None => (None, None),
+                other => panic!("filter_over 取值错误 {other:?}"),
+            };
+            if rule == r::R_filter_over_1 {
+                over = take_opt_window(rhs[1].take());
             }
             Ok(Val::FilterOver(filter, over))
         }
