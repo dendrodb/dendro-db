@@ -3,16 +3,94 @@
 // Source of truth: `crates/dendro-ir/ops/*.td`.  Regenerate after every
 // definition change; `regen-ops --check` (run by the test suite) fails on drift.
 //
-// source_hash: 0xb7bae9d4
-//   ops/std.td: 0xffee1781
+// source_hash: 0x98e0d027
+//   ops/mysql.td: 0xb3e6e51b
+//   ops/pg.td: 0x8e7bc7c6
+//   ops/sqlite.td: 0xcb55d543
+//   ops/std.td: 0xbd3db768
 
 use crate::ops::{Constraint, OpInfo, Port, Portability, Trait};
 
-pub const SOURCE_HASH: u32 = 0xb7bae9d4;
+pub const SOURCE_HASH: u32 = 0x98e0d027;
 
 // Layout is owned by the generator so `--check` can compare bytes exactly.
 #[rustfmt::skip]
 pub static OPS: &[OpInfo] = &[
+    OpInfo {
+        name: "mysql.index_hint",
+        operands: &[
+            Port { name: "input", constraint: Constraint::Any, variadic: false, optional: true },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::Any, variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure, Trait::Hint, Trait::Droppable],
+        portability: Portability::Dialect("mysql"),
+        assembly_format: "($input^)? attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "mysql.on_duplicate_key_update",
+        operands: &[
+            Port { name: "input", constraint: Constraint::AnyOf(&[Constraint::Plan, Constraint::Rel]), variadic: false, optional: false },
+            Port { name: "exprs", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Plan, Constraint::Rel]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Dialect("mysql"),
+        assembly_format: "$input `,` $exprs attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "mysql.optimizer_hint",
+        operands: &[
+            Port { name: "input", constraint: Constraint::Any, variadic: false, optional: true },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::Any, variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure, Trait::Hint, Trait::Droppable],
+        portability: Portability::Dialect("mysql"),
+        assembly_format: "($input^)? attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "pg.distinct_on",
+        operands: &[
+            Port { name: "input", constraint: Constraint::AnyOf(&[Constraint::Plan, Constraint::Rel]), variadic: false, optional: false },
+            Port { name: "exprs", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Plan, Constraint::Rel]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Dialect("pg"),
+        assembly_format: "$input `,` $exprs attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "pg.returning",
+        operands: &[
+            Port { name: "input", constraint: Constraint::Any, variadic: false, optional: false },
+            Port { name: "exprs", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::Any, variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Dialect("pg"),
+        assembly_format: "$input `,` $exprs attr-dict `:` type($result)",
+    },
+    OpInfo {
+        name: "sqlite.indexed_by",
+        operands: &[
+            Port { name: "input", constraint: Constraint::Any, variadic: false, optional: true },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::Any, variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure, Trait::Hint, Trait::Droppable],
+        portability: Portability::Dialect("sqlite"),
+        assembly_format: "($input^)? attr-dict `:` type($result)",
+    },
     OpInfo {
         name: "std.aggregate",
         operands: &[
@@ -383,6 +461,19 @@ pub static OPS: &[OpInfo] = &[
         traits: &[Trait::Terminator],
         portability: Portability::Internal,
         assembly_format: "attr-dict",
+    },
+    OpInfo {
+        name: "std.upsert",
+        operands: &[
+            Port { name: "input", constraint: Constraint::AnyOf(&[Constraint::Plan, Constraint::Rel]), variadic: false, optional: false },
+            Port { name: "exprs", constraint: Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]), variadic: true, optional: false },
+        ],
+        results: &[
+            Port { name: "result", constraint: Constraint::AnyOf(&[Constraint::Plan, Constraint::Rel]), variadic: false, optional: false },
+        ],
+        traits: &[Trait::Pure],
+        portability: Portability::Portable,
+        assembly_format: "$input `,` $exprs attr-dict `:` type($result)",
     },
     OpInfo {
         name: "std.values",

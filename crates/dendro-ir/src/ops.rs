@@ -33,6 +33,13 @@ pub enum Trait {
     Terminator,
     Region,
     Symbol,
+    /// Metadata/performance hint: legalization keeps it on the dedicated
+    /// `Native -> Translated -> PreserveAsComment -> Drop/Error` path instead
+    /// of treating it as a semantic op (DESIGN-ir-v2-ssa §6.2).
+    Hint,
+    /// Explicitly droppable in `Silent` mode; only metadata/performance
+    /// properties may carry this marker (DESIGN-ir-v2-ssa §6.1).
+    Droppable,
 }
 
 /// Type constraint attached to an operand or result port.
@@ -123,6 +130,16 @@ impl OpInfo {
 
     pub fn is_pure(&self) -> bool {
         self.has_trait(Trait::Pure)
+    }
+
+    /// Does this op declare itself a metadata/performance hint?
+    pub fn is_hint(&self) -> bool {
+        self.has_trait(Trait::Hint)
+    }
+
+    /// May `Silent` legalization delete this op?
+    pub fn is_droppable(&self) -> bool {
+        self.has_trait(Trait::Droppable)
     }
 
     /// Inclusive operand/result count range: `(min, usize::MAX)` for variadic

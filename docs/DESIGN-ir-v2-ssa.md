@@ -267,6 +267,14 @@ pub enum LossKind {
 TOML 的 schema 在生成器里校验（未知 Op、未知 LossKind、缺 target 版本都编译期失败）；
 生成的 Rust 表带 `source_hash`，能力表改动必须伴随生成物 diff。
 
+> **实施状态（P4a）**：`capabilities/*.toml` + `regen-caps` + `src/caps_gen.rs` 已落地，
+> 覆盖 pg-16 / mysql-8.0 / sqlite-3.50 的 std 基线与 §6.4 代表 Op；`caps`/`legalize`
+> 提供 `LossKind` 偏序、`Support`、`MigrationPolicy`、`MigrationReport` 与 hint 路径，
+> 并有 schema/策略测试。**P4a 只做分析**：`legalize` 不改写 module、不发射 SQL。
+> P4b 仍需真实 rewrite/emit：`std.upsert` / `pg.distinct_on` 的 lowering、MySQL 无
+> FILTER/窗口 `EXCLUDE` 等显式 `Unsupported`、`Silent` 落地时的 module 改写与
+> origin/span 保留、emit 端 golden/差分。
+
 ### 6.2 策略
 
 ```rust

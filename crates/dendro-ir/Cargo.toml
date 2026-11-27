@@ -12,4 +12,8 @@ publish = false
 name = "regen-ops"
 path = "src/bin/regen_ops.rs"
 
+[[bin]]
+name = "regen-caps"
+path = "src/bin/regen_caps.rs"
+
 [dev-dependencies]

@@ -185,6 +185,17 @@ def Std_SetOp : Std_Op<"std.setop", [Pure]> {
   let assemblyFormat = "$left `,` $right attr-dict `:` type($result)";
 }
 
+def Std_Upsert : Std_Op<"std.upsert", [Pure]> {
+  // Portable `INSERT ... ON CONFLICT` shape.  `input` is the insert source;
+  // the variadic expressions are conflict-target/assignment operands.  P4a
+  // only registers the op and its per-target capability mapping; the actual
+  // lowering/emit lands in P4b.
+  let arguments = (ins AnyOf<Plan, Rel>:$input, Variadic<AnyOf<Expr, Bool>>:$exprs);
+  let results = (outs AnyOf<Plan, Rel>:$result);
+  let portability = "portable";
+  let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
+}
+
 // ---------------------------------------------------------------------------
 // Scalar / structural ops
 // ---------------------------------------------------------------------------

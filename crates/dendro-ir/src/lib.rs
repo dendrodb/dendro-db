@@ -6,6 +6,9 @@
 //!
 //! Design and migration plan: `docs/DESIGN-ir-v2-ssa.md`.
 
+pub mod caps;
+mod caps_gen;
+pub mod legalize;
 pub mod model;
 pub mod ops;
 mod ops_gen;
@@ -13,6 +16,11 @@ pub mod pass;
 pub mod text;
 pub mod verify;
 
+pub use caps::{lookup_target, LossKind, Support, TargetProfile};
+pub use legalize::{
+    legalize, HintDisposition, HintFallback, LegalizeError, MigrationError, MigrationPolicy,
+    MigrationReport, MigrationStep, OnIncompatible,
+};
 pub use model::{
     Attr, Block, BlockId, ColumnType, FuncId, Function, Module, OpId, Operation, Region, RegionId,
     RelType, Span, Type, Value, ValueDef, ValueId,

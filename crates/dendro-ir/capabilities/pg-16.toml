@@ -1,0 +1,36 @@
+# Capability table: PostgreSQL 16.
+#
+# Restricted TOML subset understood by `regen-caps`:
+#   - `#` starts a comment (whole line only);
+#   - exactly one `[target.<dialect>-<version>]` section per file;
+#   - `"<registered-op>" = "<support>"` rows, where support is one of
+#     native | unsupported | exact:<recipe> | lossy:<recipe>:<loss> |
+#     drop:<loss>, and <loss> is metadata | performance | semantics | data.
+#
+# Do not edit without re-running `cargo run -p dendro-ir --bin regen-caps`
+# and committing `src/caps_gen.rs`.
+
+[target.pg-16]
+
+# Baseline std ops (P4a mandatory coverage).
+"std.values" = "native"
+"std.scan" = "native"
+"std.filter" = "native"
+"std.project" = "native"
+"std.join" = "native"
+"std.aggregate" = "native"
+"std.distinct" = "native"
+"std.sort" = "native"
+"std.limit" = "native"
+"std.setop" = "native"
+"std.return" = "native"
+"std.expr" = "native"
+
+# Representative dialect/portable ops.
+"std.upsert" = "exact:pg.insert_on_conflict"
+"pg.distinct_on" = "native"
+"pg.returning" = "native"
+"mysql.on_duplicate_key_update" = "exact:std.upsert"
+"mysql.index_hint" = "drop:performance"
+"mysql.optimizer_hint" = "drop:performance"
+"sqlite.indexed_by" = "drop:performance"

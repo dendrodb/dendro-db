@@ -599,7 +599,15 @@ fn parse_registry(sources: &[SourceFile]) -> Result<Registry> {
 }
 
 const TYPE_KEYS: [&str; 7] = ["any", "bool", "expr", "plan", "rel", "table", "token"];
-const TRAITS: [&str; 5] = ["Pure", "Effectful", "Terminator", "Region", "Symbol"];
+const TRAITS: [&str; 7] = [
+    "Pure",
+    "Effectful",
+    "Terminator",
+    "Region",
+    "Symbol",
+    "Hint",
+    "Droppable",
+];
 const NAMESPACES: [&str; 4] = ["std", "pg", "mysql", "sqlite"];
 
 fn validate_types(type_keys: &BTreeMap<String, String>) -> Result<()> {
