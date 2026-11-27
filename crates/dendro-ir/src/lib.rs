@@ -18,8 +18,8 @@ pub mod verify;
 
 pub use caps::{lookup_target, LossKind, Support, TargetProfile};
 pub use legalize::{
-    legalize, HintDisposition, HintFallback, LegalizeError, MigrationError, MigrationPolicy,
-    MigrationReport, MigrationStep, OnIncompatible,
+    legalize, legalize_apply, HintDisposition, HintFallback, LegalizeError, MigrationError,
+    MigrationPolicy, MigrationReport, MigrationStep, OnIncompatible,
 };
 pub use model::{
     Attr, Block, BlockId, ColumnType, FuncId, Function, Module, OpId, Operation, Region, RegionId,

@@ -289,6 +289,101 @@ impl Module {
             .find(|(_, r)| r.blocks.iter().any(|b| b.0 as usize == block))
             .map(|(i, _)| RegionId(i as u32))
     }
+
+    /// Ops reachable from function bodies, in deterministic order: functions
+    /// in arena order, then region blocks, block positions, and finally each
+    /// op's nested regions depth-first.
+    ///
+    /// Ops left in the arena by a rewrite (see [`Self::erase_op`]) are *not*
+    /// reachable and therefore not returned.  Analyses that want to see only
+    /// live operations must iterate this list, not [`Self::ops`].
+    pub fn ops_in_order(&self) -> Vec<OpId> {
+        let mut result = Vec::new();
+        let mut seen_regions = vec![false; self.regions.len()];
+        for func in &self.functions {
+            self.collect_region_ops(func.body, &mut seen_regions, &mut result);
+        }
+        result
+    }
+
+    fn collect_region_ops(&self, region: RegionId, seen: &mut [bool], out: &mut Vec<OpId>) {
+        let index = region.0 as usize;
+        if seen[index] {
+            return;
+        }
+        seen[index] = true;
+        for &block in &self.regions[index].blocks {
+            for &op in &self.blocks[block.0 as usize].ops {
+                out.push(op);
+                for &nested in &self.ops[op.0 as usize].regions {
+                    self.collect_region_ops(nested, seen, out);
+                }
+            }
+        }
+    }
+
+    /// Is `value` used by any operation operand?
+    pub fn is_used(&self, value: ValueId) -> bool {
+        self.ops.iter().any(|op| op.operands.contains(&value))
+    }
+
+    /// Rewrite every SSA use of `from` to `to`.
+    ///
+    /// Uses are operation operands, including terminators and ops in nested
+    /// regions.  Block arguments are *definitions*, not uses: there is no
+    /// operand slot to rewrite there, and changing the `Block.args` list would
+    /// invalidate every `Value.def`, so it is intentionally left untouched.
+    /// This keeps the verifier green after legalization removes an op.
+    pub fn replace_all_uses(&mut self, from: ValueId, to: ValueId) {
+        if from == to {
+            return;
+        }
+        for op in &mut self.ops {
+            for operand in &mut op.operands {
+                if *operand == from {
+                    *operand = to;
+                }
+            }
+        }
+    }
+
+    /// Which block (if any) currently lists `op` in its body?
+    pub fn block_of_op(&self, op: OpId) -> Option<BlockId> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .find(|(_, block)| block.ops.contains(&op))
+            .map(|(index, _)| BlockId(index as u32))
+    }
+
+    /// Remove `op` from its block without reordering the arena.  The operation
+    /// and its result values stay allocated as dead entries: their definitions
+    /// remain internally consistent so [`crate::verify`] does not misreport the
+    /// module.  Returns whether a block listed the op.
+    ///
+    /// Removing a terminator would break the block invariant; callers must not
+    /// erase terminators (legalization only removes droppable/hint ops).
+    pub fn remove_op_from_block(&mut self, op: OpId) -> bool {
+        for block in &mut self.blocks {
+            if let Some(position) = block.ops.iter().position(|id| *id == op) {
+                block.ops.remove(position);
+                if block.terminator == Some(op) {
+                    block.terminator = None;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Erase `op` from its block, keeping a dead arena entry.
+    ///
+    /// This is the legalization-facing name for [`Self::remove_op_from_block`];
+    /// callers must have redirected or removed every use of the op's results
+    /// first (see [`Self::replace_all_uses`]).
+    pub fn erase_op(&mut self, op: OpId) -> bool {
+        self.remove_op_from_block(op)
+    }
 }
 
 /// A name is a terminator iff the op definition declares the `Terminator`

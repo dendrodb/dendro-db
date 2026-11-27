@@ -271,9 +271,16 @@ TOML 的 schema 在生成器里校验（未知 Op、未知 LossKind、缺 target
 > 覆盖 pg-16 / mysql-8.0 / sqlite-3.50 的 std 基线与 §6.4 代表 Op；`caps`/`legalize`
 > 提供 `LossKind` 偏序、`Support`、`MigrationPolicy`、`MigrationReport` 与 hint 路径，
 > 并有 schema/策略测试。**P4a 只做分析**：`legalize` 不改写 module、不发射 SQL。
-> P4b 仍需真实 rewrite/emit：`std.upsert` / `pg.distinct_on` 的 lowering、MySQL 无
-> FILTER/窗口 `EXCLUDE` 等显式 `Unsupported`、`Silent` 落地时的 module 改写与
-> origin/span 保留、emit 端 golden/差分。
+>
+> **实施状态（P4b1）**：`legalize_apply` 在 `legalize` 分析通过后，只应用模块级结构改写：
+> 已知无损 Exact 重命名（`mysql.on_duplicate_key_update` ↔ `std.upsert`，形状与属性保持，
+> 可选记录 `origin`）、`Silent`/hint `Drop` 下可丢弃 Op 的移除（活跃 use 重定向到
+> passthrough input，无 input 且被使用则显式 `CannotDrop`）、以及
+> `PreserveAsComment` 的 hint 文本保留（`HintStep.text`）。未知/未实现 recipe 与
+> 有损重写一律显式 `UnsupportedRecipe`，不静默跳过；重写后重新 verify。
+> **P4b1 仍不发射 SQL**：`std.upsert` → `pg.insert_on_conflict` / `sqlite.on_conflict`、
+> `pg.distinct_on` → ROW_NUMBER 等真实 lowering、MySQL 无 FILTER/窗口 `EXCLUDE`
+> 的显式 `Unsupported`，以及 emit 端 golden/差分属于 P4b2。
 
 ### 6.2 策略
 

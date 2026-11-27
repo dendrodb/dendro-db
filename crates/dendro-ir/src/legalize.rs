@@ -1,10 +1,17 @@
-//! Legalization analysis: check a module against a target capability table and
-//! a [`MigrationPolicy`], producing a [`MigrationReport`].
+//! Legalization: check a module against a target capability table and a
+//! [`MigrationPolicy`], producing a [`MigrationReport`].
 //!
-//! P4a is analysis-only: [`legalize`] never rewrites the module or emits SQL.
+//! [`legalize`] is analysis-only: it never rewrites the module or emits SQL.
 //! It answers "can this module be legalized for target X under policy P, and
 //! what would be lost?" and returns either the report or a hard
-//! [`LegalizeError`].  The actual rewrite/emit pipeline is P4b.
+//! [`LegalizeError`].
+//!
+//! [`legalize_apply`] (P4b1) reuses that analysis and applies only the
+//! *module-level* part of the plan: known exact op renames, droppable-op removal
+//! with use redirection, and hint retention metadata.  Rewrites that need a
+//! real lowering recipe (lossy rewrites, target-specific exact recipes such as
+//! `pg.insert_on_conflict`) are still explicit [`LegalizeError::UnsupportedRecipe`]
+//! errors rather than silent no-ops.  SQL emission is P4b2.
 //!
 //! Rules (DESIGN-ir-v2-ssa §6.2):
 //!
@@ -28,7 +35,7 @@
 use std::fmt;
 
 use crate::caps::{lookup_target, LossKind, Support, TargetProfile};
-use crate::model::{Module, Operation};
+use crate::model::{Attr, Module, OpId, Operation, ValueId};
 use crate::ops::lookup_op;
 use crate::verify::{verify, VerifyError};
 
@@ -133,6 +140,9 @@ pub enum HintDisposition {
 pub struct HintStep {
     pub op: String,
     pub disposition: HintDisposition,
+    /// Original hint payload (`text`/`comment`/`hint` attr, else the op name),
+    /// retained so P4b2 can emit it as a SQL comment next to the statement.
+    pub text: Option<String>,
     pub detail: String,
 }
 
@@ -191,6 +201,27 @@ pub enum LegalizeError {
         target: String,
         report: Box<MigrationReport>,
     },
+    /// The capability table names a lowering recipe, but P4b1 has no
+    /// module-level rewrite for it (or the recipe is not a registered op whose
+    /// shape matches).  Rewriting is never silently skipped.
+    UnsupportedRecipe {
+        op: String,
+        recipe: Option<String>,
+        target: String,
+        reason: String,
+    },
+    /// A droppable op must be removed, but its result is still used and there
+    /// is no type-compatible pass-through input to redirect uses to.
+    CannotDrop {
+        op: String,
+        target: String,
+        reason: String,
+    },
+    /// Internal invariant: the rewritten module no longer verifies.  Callers
+    /// must treat this as a bug, not as an expected migration failure.
+    RewriteInvalid {
+        errors: Vec<VerifyError>,
+    },
 }
 
 impl fmt::Display for LegalizeError {
@@ -220,6 +251,29 @@ impl fmt::Display for LegalizeError {
                     report.errors.len()
                 )
             }
+            LegalizeError::UnsupportedRecipe {
+                op,
+                recipe,
+                target,
+                reason,
+            } => {
+                let recipe = recipe.as_deref().unwrap_or("<none>");
+                write!(
+                    f,
+                    "target `{target}` cannot apply recipe `{recipe}` to op `{op}`: {reason}"
+                )
+            }
+            LegalizeError::CannotDrop { op, target, reason } => {
+                write!(f, "target `{target}` cannot drop op `{op}`: {reason}")
+            }
+            LegalizeError::RewriteInvalid { errors } => {
+                let messages = errors
+                    .iter()
+                    .map(|error| error.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                write!(f, "rewritten module does not verify: {messages}")
+            }
         }
     }
 }
@@ -242,8 +296,10 @@ pub fn legalize(
     verify(module).map_err(|errors| LegalizeError::InvalidModule { errors })?;
 
     let mut report = MigrationReport::default();
-    // `module.ops` is the arena in creation order: deterministic across runs.
-    for op in &module.ops {
+    // Live ops only, in its deterministic region/block order.  Ops left in the
+    // arena by `erase_op` are dead and must not be re-legalized.
+    for op_id in module.ops_in_order() {
+        let op = &module.ops[op_id.0 as usize];
         legalize_op(op, profile, policy, &mut report);
     }
 
@@ -254,6 +310,277 @@ pub fn legalize(
             target: target.to_string(),
             report: Box::new(report),
         })
+    }
+}
+
+/// Apply module-level legalization for `target` (P4b1).
+///
+/// The analysis ([`legalize`]) runs first; if it rejects anything, the module
+/// is left untouched.  A preflight pass then computes every structural action
+/// and only once the whole plan is known to be applicable does the module
+/// mutate, so a recipe that P4b1 cannot apply cannot leave a half-rewritten
+/// module behind.  The result is verified before it is returned.
+///
+/// P4b1 applies only:
+/// - known lossless exact renames (`mysql.on_duplicate_key_update` <-> `std.upsert`);
+/// - removal of droppable ops under `Silent`/hint-fallback `Drop`, redirecting
+///   live uses to the op's pass-through input operand;
+/// - hint retention metadata (`report.hints[].text`) for `PreserveAsComment`.
+///
+/// It deliberately does **not** emit SQL and does not implement lossy or
+/// target-specific lowering recipes; those are explicit
+/// [`LegalizeError::UnsupportedRecipe`] errors (DESIGN-ir-v2-ssa §6.2, P4b2).
+pub fn legalize_apply(
+    module: &mut Module,
+    target: &str,
+    policy: MigrationPolicy,
+) -> Result<MigrationReport, LegalizeError> {
+    let report = legalize(module, target, policy)?;
+    let profile = lookup_target(target).ok_or_else(|| LegalizeError::UnknownTarget {
+        target: target.to_string(),
+    })?;
+
+    let actions = plan_apply(module, profile, policy)?;
+    // Reverse order: SSA defs dominate uses, so removing consumers before
+    // producers keeps redirected chains valid when several dropped ops feed
+    // each other (a forward pass could redirect to a just-erased value).
+    for action in actions.into_iter().rev() {
+        match action {
+            ApplyAction::Rename { op, to, origin } => {
+                let operation = &mut module.ops[op.0 as usize];
+                if let Some(origin) = origin {
+                    // Keep the normalization trace (§4: `origin` + span are
+                    // retained), without overwriting an existing origin.
+                    operation
+                        .attrs
+                        .entry("origin".to_string())
+                        .or_insert(Attr::Str(origin));
+                }
+                operation.name = to.to_string();
+            }
+            ApplyAction::Remove { op, redirect } => {
+                if let Some((from, to)) = redirect {
+                    module.replace_all_uses(from, to);
+                }
+                module.erase_op(op);
+            }
+        }
+    }
+
+    verify(module).map_err(|errors| LegalizeError::RewriteInvalid { errors })?;
+    Ok(report)
+}
+
+/// One preflighted structural rewrite.  No module mutation happens until the
+/// whole action list is known to be applicable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ApplyAction {
+    Rename {
+        op: OpId,
+        to: &'static str,
+        /// `origin` attr to record when `MigrationPolicy::keep_origin` is set.
+        origin: Option<String>,
+    },
+    Remove {
+        op: OpId,
+        /// `(dropped result, pass-through input)` uses to rewrite first.
+        redirect: Option<(ValueId, ValueId)>,
+    },
+}
+
+fn plan_apply(
+    module: &Module,
+    profile: &TargetProfile,
+    policy: MigrationPolicy,
+) -> Result<Vec<ApplyAction>, LegalizeError> {
+    let mut actions = Vec::new();
+    for op_id in module.ops_in_order() {
+        let op = &module.ops[op_id.0 as usize];
+        let Some(info) = lookup_op(&op.name) else {
+            // `legalize` already rejected this; keep the planner total.
+            return Err(LegalizeError::UnsupportedRecipe {
+                op: op.name.clone(),
+                recipe: None,
+                target: profile.id(),
+                reason: "op is not registered in ops/*.td".to_string(),
+            });
+        };
+        let Some(support) = profile.capability(&op.name) else {
+            return Err(LegalizeError::UnsupportedRecipe {
+                op: op.name.clone(),
+                recipe: None,
+                target: profile.id(),
+                reason: "target profile has no capability entry".to_string(),
+            });
+        };
+
+        if info.is_hint() {
+            // `legalize` already resolved the policy; P4b1 only physically
+            // removes hints when the fallback is `Drop`.  Native/translated
+            // hints and `PreserveAsComment` stay: P4b2 emits them from
+            // `report.hints` (comment text included).
+            if matches!(support, Support::Drop(_) | Support::Unsupported)
+                && policy.hint_fallback == HintFallback::Drop
+            {
+                actions.push(plan_remove(module, op_id, op, profile)?);
+            }
+            continue;
+        }
+
+        match support {
+            Support::Native => {}
+            Support::Exact(recipe) => {
+                actions.push(plan_rename(op_id, op, recipe, policy, profile)?);
+            }
+            Support::Lossy(recipe, _) => {
+                return Err(unsupported_recipe(
+                    op,
+                    Some(recipe),
+                    profile,
+                    "lossy rewrites are not implemented in P4b1 (SQL lowering is P4b2)",
+                ));
+            }
+            Support::Drop(_) => {
+                if !info.is_droppable() {
+                    return Err(LegalizeError::CannotDrop {
+                        op: op.name.clone(),
+                        target: profile.id(),
+                        reason:
+                            "capability declares a drop for an op without the `Droppable` trait"
+                                .to_string(),
+                    });
+                }
+                actions.push(plan_remove(module, op_id, op, profile)?);
+            }
+            Support::Unsupported => {
+                if info.is_droppable() && policy.on_incompatible == OnIncompatible::Silent {
+                    actions.push(plan_remove(module, op_id, op, profile)?);
+                } else {
+                    return Err(unsupported_recipe(
+                        op,
+                        None,
+                        profile,
+                        "target has no representation and P4b1 has no lowering; \
+                         a semantic op is never dropped silently",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(actions)
+}
+
+fn plan_rename(
+    op_id: OpId,
+    op: &Operation,
+    recipe: &'static str,
+    policy: MigrationPolicy,
+    profile: &TargetProfile,
+) -> Result<ApplyAction, LegalizeError> {
+    let Some(target_info) = lookup_op(recipe) else {
+        return Err(unsupported_recipe(
+            op,
+            Some(recipe),
+            profile,
+            "recipe is not a registered op; P4b2 must lower it to SQL",
+        ));
+    };
+    let Some(source_info) = lookup_op(&op.name) else {
+        return Err(unsupported_recipe(
+            op,
+            Some(recipe),
+            profile,
+            "source op is not registered in ops/*.td",
+        ));
+    };
+    // A rename is lossless only when the destination op has the same ports.
+    // Attributes are carried verbatim (the recipe must not depend on a
+    // different attribute layout); P4b2 owns any payload translation.
+    if source_info.operands != target_info.operands || source_info.results != target_info.results {
+        return Err(unsupported_recipe(
+            op,
+            Some(recipe),
+            profile,
+            "recipe changes the op shape; P4b1 only applies lossless renames",
+        ));
+    }
+    let origin = if policy.keep_origin && !op.attrs.contains_key("origin") {
+        Some(op.name.clone())
+    } else {
+        None
+    };
+    Ok(ApplyAction::Rename {
+        op: op_id,
+        to: recipe,
+        origin,
+    })
+}
+
+fn plan_remove(
+    module: &Module,
+    op_id: OpId,
+    op: &Operation,
+    profile: &TargetProfile,
+) -> Result<ApplyAction, LegalizeError> {
+    let cannot_drop = |reason: String| LegalizeError::CannotDrop {
+        op: op.name.clone(),
+        target: profile.id(),
+        reason,
+    };
+
+    if op.results.len() > 1 {
+        if op.results.iter().any(|&result| module.is_used(result)) {
+            return Err(cannot_drop(format!(
+                "{} results are used and a multi-result drop has no single pass-through input",
+                op.results.len()
+            )));
+        }
+        return Ok(ApplyAction::Remove {
+            op: op_id,
+            redirect: None,
+        });
+    }
+    let Some(&result) = op.results.first() else {
+        return Ok(ApplyAction::Remove {
+            op: op_id,
+            redirect: None,
+        });
+    };
+    if !module.is_used(result) {
+        return Ok(ApplyAction::Remove {
+            op: op_id,
+            redirect: None,
+        });
+    }
+    let Some(&input) = op.operands.first() else {
+        return Err(cannot_drop(
+            "result is still used but the op has no pass-through input operand".to_string(),
+        ));
+    };
+    let result_ty = &module.values[result.0 as usize].ty;
+    let input_ty = &module.values[input.0 as usize].ty;
+    if result_ty != input_ty {
+        return Err(cannot_drop(format!(
+            "result type {result_ty:?} does not match pass-through input type {input_ty:?}"
+        )));
+    }
+    Ok(ApplyAction::Remove {
+        op: op_id,
+        redirect: Some((result, input)),
+    })
+}
+
+fn unsupported_recipe(
+    op: &Operation,
+    recipe: Option<&str>,
+    profile: &TargetProfile,
+    reason: impl Into<String>,
+) -> LegalizeError {
+    LegalizeError::UnsupportedRecipe {
+        op: op.name.clone(),
+        recipe: recipe.map(str::to_string),
+        target: profile.id(),
+        reason: reason.into(),
     }
 }
 
@@ -281,7 +608,7 @@ fn legalize_op(
         return;
     };
     if info.is_hint() {
-        legalize_hint(&op.name, support, profile, policy, report);
+        legalize_hint(op, support, profile, policy, report);
     } else {
         legalize_regular(
             &op.name,
@@ -394,33 +721,36 @@ fn legalize_regular(
 }
 
 fn legalize_hint(
-    name: &str,
+    op: &Operation,
     support: Support,
     profile: &TargetProfile,
     policy: MigrationPolicy,
     report: &mut MigrationReport,
 ) {
     match support {
-        Support::Native => report.hints.push(HintStep {
-            op: name.to_string(),
-            disposition: HintDisposition::Native,
-            detail: "target supports the hint natively".to_string(),
-        }),
-        Support::Exact(recipe) => report.hints.push(HintStep {
-            op: name.to_string(),
-            disposition: HintDisposition::Translated,
-            detail: format!("equivalent hint translation via `{recipe}`"),
-        }),
+        Support::Native => push_hint(
+            report,
+            op,
+            HintDisposition::Native,
+            "target supports the hint natively",
+        ),
+        Support::Exact(recipe) => push_hint(
+            report,
+            op,
+            HintDisposition::Translated,
+            format!("equivalent hint translation via `{recipe}`"),
+        ),
         Support::Lossy(recipe, loss) => {
             if !loss.is_semantic() || policy.allow_semantic_loss {
-                report.hints.push(HintStep {
-                    op: name.to_string(),
-                    disposition: HintDisposition::Translated,
-                    detail: format!("approximate hint translation via `{recipe}` ({loss})"),
-                });
+                push_hint(
+                    report,
+                    op,
+                    HintDisposition::Translated,
+                    format!("approximate hint translation via `{recipe}` ({loss})"),
+                );
             } else {
                 hint_fallback(
-                    name,
+                    op,
                     loss,
                     profile,
                     policy,
@@ -433,7 +763,7 @@ fn legalize_hint(
             }
         }
         Support::Drop(loss) => hint_fallback(
-            name,
+            op,
             loss,
             profile,
             policy,
@@ -441,7 +771,7 @@ fn legalize_hint(
             "target does not support the hint".to_string(),
         ),
         Support::Unsupported => hint_fallback(
-            name,
+            op,
             LossKind::PerformanceOnly,
             profile,
             policy,
@@ -451,8 +781,32 @@ fn legalize_hint(
     }
 }
 
+/// Original hint payload for comment preservation / diagnostics.
+fn hint_text(op: &Operation) -> Option<String> {
+    for key in ["text", "comment", "hint"] {
+        if let Some(Attr::Str(text)) = op.attrs.get(key) {
+            return Some(text.clone());
+        }
+    }
+    Some(op.name.clone())
+}
+
+fn push_hint(
+    report: &mut MigrationReport,
+    op: &Operation,
+    disposition: HintDisposition,
+    detail: impl Into<String>,
+) {
+    report.hints.push(HintStep {
+        op: op.name.clone(),
+        disposition,
+        text: hint_text(op),
+        detail: detail.into(),
+    });
+}
+
 fn hint_fallback(
-    name: &str,
+    op: &Operation,
     loss: LossKind,
     profile: &TargetProfile,
     policy: MigrationPolicy,
@@ -460,26 +814,28 @@ fn hint_fallback(
     reason: String,
 ) {
     match policy.hint_fallback {
-        HintFallback::PreserveAsComment => report.hints.push(HintStep {
-            op: name.to_string(),
-            disposition: HintDisposition::PreserveAsComment,
-            detail: format!("{reason}; preserved as a SQL comment"),
-        }),
+        HintFallback::PreserveAsComment => push_hint(
+            report,
+            op,
+            HintDisposition::PreserveAsComment,
+            format!("{reason}; preserved as a SQL comment"),
+        ),
         HintFallback::Drop => {
-            report.hints.push(HintStep {
-                op: name.to_string(),
-                disposition: HintDisposition::Dropped,
-                detail: format!("{reason}; dropped by hint_fallback"),
-            });
+            push_hint(
+                report,
+                op,
+                HintDisposition::Dropped,
+                format!("{reason}; dropped by hint_fallback"),
+            );
             report.dropped.push(MigrationStep::new(
-                name,
+                &op.name,
                 None,
                 Some(loss),
                 format!("hint dropped by hint_fallback ({loss})"),
             ));
         }
         HintFallback::Error => report.errors.push(MigrationError::new(
-            name,
+            &op.name,
             profile,
             format!("{reason}; hint_fallback=error"),
         )),
