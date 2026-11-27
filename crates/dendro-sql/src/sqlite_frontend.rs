@@ -17,6 +17,10 @@
 //!   `std.distinct` above the projection, matching the v1 `build_plan` order;
 //! - `SELECT *`, plain columns, `AS` aliases and simple expression
 //!   projections;
+//! - `GROUP BY` keys and aggregate calls (`count` / `sum` / `avg` / `min` /
+//!   `max`, including `count(*)` and `DISTINCT` arguments) from the projection
+//!   and `HAVING`; `HAVING` lowers to `std.filter` above `std.aggregate`.
+//!   Aggregate keys/arguments are SSA operands (`expr_layout = "ssa"`);
 //! - `WHERE` with columns (optionally table-qualified), integer/float/string/
 //!   `NULL`/`TRUE`/`FALSE` literals, comparisons, `AND`/`OR`/`NOT`,
 //!   arithmetic, `IS [NOT] NULL`, `IN` lists, `BETWEEN` and simple scalar
@@ -24,11 +28,14 @@
 //! - `ORDER BY … [ASC|DESC]` and integer `LIMIT`/`OFFSET`;
 //! - `SELECT` without `FROM` (constant query) lowers to `std.values`.
 //!
-//! Everything else (`RIGHT`/`FULL`/`NATURAL` joins, `JOIN … USING`, aggregate/
-//! `GROUP BY`/`HAVING`, windows, compound selects, CTEs, subqueries, DML/DDL,
-//! `CASE`, `CAST`, bind parameters, `LIKE`/`GLOB`/…, `NULLS FIRST/LAST`) is an
-//! explicit `Unsupported` error with source position — never a silent
-//! approximation.
+//! Everything else (`RIGHT`/`FULL`/`NATURAL` joins, `JOIN … USING`, window
+//! functions, `WINDOW`, aggregate `FILTER`/`WITHIN GROUP`, `GROUP BY ALL`,
+//! compound selects, CTEs, subqueries, DML/DDL, `CASE`, `CAST`, bind
+//! parameters, `LIKE`/`GLOB`/…, `NULLS FIRST/LAST`) is an explicit
+//! `Unsupported` error with source position — never a silent approximation.
+//! Aggregate functions outside the v1 set (`total`, `group_concat`,
+//! `string_agg`) are rejected explicitly instead of being lowered as scalar
+//! calls.
 //!
 //! Note on `FROM` items: `sltAST` stores `jointype` on the *left* item of each
 //! join edge (`items[k].jointype` describes how `k` joins to `k + 1`), while
@@ -42,6 +49,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::agg::AggCall;
 use dendro_ir::{Attr, BlockId, Module, Type, ValueId};
 use dendro_parse::dialect::slt;
 use dendro_parse::dialect::slt::ast::{
@@ -79,7 +87,15 @@ fn malformed(expr: &Expr, what: &str) -> String {
 /// module.  Any unsupported construct returns `Err` with the reason and the
 /// source span.
 pub fn parse_sqlite_to_ssa(sql: &str) -> Result<(Module, ValueId), String> {
-    let batch = slt::parse(sql).map_err(|err| format!("SQLite parse error: {err}"))?;
+    let batch = slt::parse(sql).map_err(|err| {
+        // sltAST has no `GROUP BY ALL` node: the grammar rejects it before
+        // lowering.  Surface the intended construct (with the parse span)
+        // instead of a bare "near ALL" syntax error.
+        if mentions_group_by_all(sql) {
+            return unsupported(err.span(), "GROUP BY ALL");
+        }
+        format!("SQLite parse error: {err}")
+    })?;
     let stmt = match batch.stmts.len() {
         1 => &batch.stmts[0],
         0 => {
@@ -122,6 +138,21 @@ pub fn parse_sqlite_to_ssa(sql: &str) -> Result<(Module, ValueId), String> {
         ));
     }
     Ok((module, root))
+}
+
+/// True when the SQL text contains the three words `GROUP BY ALL`.
+///
+/// Only consulted after `slt::parse` failed, because `GROUP BY ALL` has no
+/// sltAST representation.  Comments/strings could contain the phrase, but the
+/// statement is already unparseable at that point; the diagnostic only names
+/// the construct more precisely.
+fn mentions_group_by_all(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.windows(3).any(|window| window == ["group", "by", "all"])
 }
 
 fn command_kind(cmd: &SltCmd) -> &'static str {
@@ -168,6 +199,28 @@ fn lower_select(module: &mut Module, block: BlockId, select: &Select) -> Result<
     if let Some(pred) = &select.where_ {
         let pred = lower_expr(module, block, pred, true)?;
         input = add_plan_op(module, block, "std.filter", vec![input, pred], Attrs::new());
+    }
+
+    // GROUP BY / HAVING / aggregate calls.  Order matches `build_plan`:
+    // Aggregate (GROUP BY keys + aggregate args) → HAVING filter → Project.
+    let keys = lower_group_keys(module, block, select)?;
+    let aggs = collect_aggregate_calls(module, block, select)?;
+    if let Some(having) = &select.having {
+        // `build_plan` silently drops HAVING when there is no aggregation
+        // context; that is not a plan shape we reproduce.
+        if keys.is_empty() && aggs.is_empty() {
+            return Err(unsupported(
+                having.span,
+                "HAVING without GROUP BY or aggregate",
+            ));
+        }
+    }
+    if !keys.is_empty() || !aggs.is_empty() {
+        input = add_aggregate_op(module, block, input, &keys, &aggs);
+        if let Some(having) = &select.having {
+            let pred = lower_expr(module, block, having, true)?;
+            input = add_plan_op(module, block, "std.filter", vec![input, pred], Attrs::new());
+        }
     }
 
     // Projection.  `SELECT *` keeps the v1 representation: wildcard = true
@@ -289,17 +342,288 @@ fn reject_unsupported_clauses(select: &Select) -> Result<(), String> {
     if select.values.is_some() {
         return Err(unsupported(select.span, "VALUES query"));
     }
-    if select.group_by.is_some() {
-        return Err(unsupported(select.span, "GROUP BY"));
-    }
-    if select.having.is_some() {
-        return Err(unsupported(select.span, "HAVING"));
-    }
     if !select.window_defs.is_empty() {
         return Err(unsupported(select.span, "WINDOW clause"));
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// GROUP BY / aggregate calls
+// ---------------------------------------------------------------------------
+
+/// One aggregate call plus the SSA value of its argument (if any).
+///
+/// `AggCall` itself carries the decoded `sqlparser` expression because that is
+/// the v1 shape; the SSA value is reused when building `std.aggregate` so the
+/// argument is lowered once and stays a first-class operand.
+struct AggSpec {
+    call: AggCall,
+    arg_value: Option<ValueId>,
+}
+
+/// SQLite aggregate functions the v1 aggregate plan models
+/// (`scan::has_agg_expr` / `plan::collect_agg_calls_plan`).
+fn is_supported_aggregate(name: &str) -> bool {
+    matches!(name, "count" | "sum" | "avg" | "min" | "max")
+}
+
+/// Aggregate names SQLite knows but the v1 plan does not model.  Falling back
+/// to a scalar `std.function` would silently change the query, so they are an
+/// explicit `Unsupported`.
+fn is_unmodelled_aggregate(name: &str) -> bool {
+    matches!(name, "total" | "group_concat" | "string_agg")
+}
+
+/// Lower `GROUP BY` keys to SSA operands, resolving projection aliases the way
+/// `build_plan` does (bare identifier matching a projection alias by
+/// case-insensitive name).
+fn lower_group_keys(
+    module: &mut Module,
+    block: BlockId,
+    select: &Select,
+) -> Result<Vec<ValueId>, String> {
+    let Some(group) = &select.group_by else {
+        return Ok(Vec::new());
+    };
+    let aliases: Vec<(String, &Expr)> = select
+        .cols
+        .items
+        .iter()
+        .filter_map(|elem| {
+            elem.name
+                .as_ref()
+                .map(|name| (name.text.to_ascii_lowercase(), &elem.expr))
+        })
+        .collect();
+    let mut keys = Vec::with_capacity(group.items.len());
+    for elem in &group.items {
+        if elem.sorter_ref {
+            return Err(unsupported(
+                elem.expr.span,
+                "ORDER BY inside GROUP BY",
+            ));
+        }
+        let expr = resolve_group_alias(&elem.expr, &aliases);
+        keys.push(lower_expr(module, block, expr, false)?);
+    }
+    Ok(keys)
+}
+
+fn resolve_group_alias<'a>(expr: &'a Expr, aliases: &[(String, &'a Expr)]) -> &'a Expr {
+    if expr.op != EOp::Id || expr.table.is_some() {
+        return expr;
+    }
+    let Some(tok) = &expr.tok else {
+        return expr;
+    };
+    let key = tok.text.to_ascii_lowercase();
+    aliases
+        .iter()
+        .find(|(alias, _)| *alias == key)
+        .map(|(_, projected)| *projected)
+        .unwrap_or(expr)
+}
+
+/// Collect aggregate calls from the projection and `HAVING` in `build_plan`'s
+/// traversal order, deduplicated by display text.
+fn collect_aggregate_calls(
+    module: &mut Module,
+    block: BlockId,
+    select: &Select,
+) -> Result<Vec<AggSpec>, String> {
+    let mut out: Vec<AggSpec> = Vec::new();
+    for elem in &select.cols.items {
+        if is_plain_wildcard(&elem.expr) || is_qualified_wildcard(&elem.expr) {
+            continue;
+        }
+        collect_aggregates(module, block, &elem.expr, &mut out)?;
+    }
+    if let Some(having) = &select.having {
+        collect_aggregates(module, block, having, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn collect_aggregates(
+    module: &mut Module,
+    block: BlockId,
+    expr: &Expr,
+    out: &mut Vec<AggSpec>,
+) -> Result<(), String> {
+    if expr.op == EOp::Function {
+        let name = expr
+            .tok
+            .as_ref()
+            .ok_or_else(|| malformed(expr, "function call without a name"))?;
+        let lower = name.text.to_ascii_lowercase();
+        if is_supported_aggregate(&lower) {
+            let spec = build_aggregate_call(module, block, expr, name)?;
+            if !out.iter().any(|existing| existing.call.display == spec.call.display) {
+                out.push(spec);
+            }
+        } else if is_unmodelled_aggregate(&lower) {
+            return Err(unsupported(
+                expr.span,
+                format!(
+                    "aggregate function `{}` (not modelled by the v1 aggregate plan)",
+                    name.text
+                ),
+            ));
+        }
+        // `collect_agg_calls_plan` also descends into function arguments.
+        if let Some(args) = &expr.args {
+            for arg in &args.items {
+                collect_aggregates(module, block, &arg.expr, out)?;
+            }
+        }
+        return Ok(());
+    }
+    if is_binary_expr(expr.op) {
+        for side in [&expr.left, &expr.right].into_iter().flatten() {
+            collect_aggregates(module, block, side, out)?;
+        }
+        return Ok(());
+    }
+    if expr.op == EOp::Cast {
+        if let Some(inner) = &expr.left {
+            collect_aggregates(module, block, inner, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Binary nodes traversed by `plan::collect_agg_calls_plan` (`Expr::BinaryOp`).
+fn is_binary_expr(op: EOp) -> bool {
+    matches!(
+        op,
+        EOp::And
+            | EOp::Or
+            | EOp::Is
+            | EOp::Isnot
+            | EOp::Eq
+            | EOp::Ne
+            | EOp::Gt
+            | EOp::Ge
+            | EOp::Lt
+            | EOp::Le
+            | EOp::Bitand
+            | EOp::Bitor
+            | EOp::Lshift
+            | EOp::Rshift
+            | EOp::Plus
+            | EOp::Minus
+            | EOp::Star
+            | EOp::Slash
+            | EOp::Rem
+            | EOp::Concat
+            | EOp::Ptr
+    )
+}
+
+fn build_aggregate_call(
+    module: &mut Module,
+    block: BlockId,
+    expr: &Expr,
+    name: &dendro_parse::dialect::slt::ast::SStr,
+) -> Result<AggSpec, String> {
+    if expr.window.is_some() {
+        return Err(unsupported(expr.span, "window function (OVER)"));
+    }
+    if expr.filter.is_some() {
+        return Err(unsupported(expr.span, "aggregate FILTER (WHERE ...)"));
+    }
+    let empty = ExprList::default();
+    let items = expr
+        .args
+        .as_ref()
+        .unwrap_or(&empty)
+        .items
+        .as_slice();
+    if items.iter().any(|arg| arg.sorter_ref) {
+        return Err(unsupported(expr.span, "aggregate ORDER BY / WITHIN GROUP"));
+    }
+    // sltAST records `f(*)` as an empty argument list plus the star flag; the
+    // `*` argument shape is also accepted defensively.
+    let star = expr.num == Some(1)
+        || (items.len() == 1 && items[0].expr.op == EOp::Asterisk);
+    if star {
+        if expr.distinct {
+            return Err(unsupported(expr.span, "DISTINCT with `*` aggregate argument"));
+        }
+        if items.iter().any(|arg| arg.expr.op != EOp::Asterisk) {
+            return Err(unsupported(expr.span, "`*` mixed with other aggregate arguments"));
+        }
+    }
+    let mut arg_value = None;
+    let mut arg_expr = None;
+    let mut rendered = Vec::with_capacity(items.len());
+    if !star {
+        for (index, item) in items.iter().enumerate() {
+            let value = lower_expr(module, block, &item.expr, false)?;
+            let decoded = crate::ssa_bridge::expr_from_ssa(module, value, false)?;
+            if index == 0 {
+                arg_expr = Some(decoded.clone());
+                arg_value = Some(value);
+            }
+            rendered.push(decoded.to_string());
+        }
+    }
+    let args = if star {
+        "*".to_string()
+    } else {
+        rendered.join(", ")
+    };
+    let display = format!(
+        "{}({}{})",
+        name.text,
+        if expr.distinct { "DISTINCT " } else { "" },
+        args
+    );
+    Ok(AggSpec {
+        call: AggCall {
+            func: name.text.to_ascii_lowercase(),
+            arg: arg_expr,
+            distinct: expr.distinct,
+            is_star: star,
+            display,
+        },
+        arg_value,
+    })
+}
+
+/// Build `std.aggregate` with the P1c-3 typed layout: input, GROUP BY keys,
+/// then aggregate arguments as SSA operands (`expr_layout = "ssa"`).
+fn add_aggregate_op(
+    module: &mut Module,
+    block: BlockId,
+    input: ValueId,
+    keys: &[ValueId],
+    aggs: &[AggSpec],
+) -> ValueId {
+    let arg_count = aggs.iter().filter(|agg| agg.arg_value.is_some()).count();
+    let mut operands = Vec::with_capacity(1 + keys.len() + arg_count);
+    operands.push(input);
+    operands.extend_from_slice(keys);
+    let mut attrs = Attrs::new();
+    put_str(&mut attrs, "expr_layout", "ssa");
+    put_len(&mut attrs, "keys_len", keys.len());
+    put_len(&mut attrs, "aggs_len", aggs.len());
+    for (index, agg) in aggs.iter().enumerate() {
+        let prefix = format!("aggs.{index}");
+        put_str(&mut attrs, &format!("{prefix}.func"), &agg.call.func);
+        if let Some(arg) = agg.arg_value {
+            let arg_index = operands.len() - 1;
+            operands.push(arg);
+            attrs.insert(format!("{prefix}.arg_index"), Attr::Int(arg_index as i64));
+        }
+        put_bool(&mut attrs, &format!("{prefix}.distinct"), agg.call.distinct);
+        put_bool(&mut attrs, &format!("{prefix}.is_star"), agg.call.is_star);
+        put_str(&mut attrs, &format!("{prefix}.display"), &agg.call.display);
+    }
+    add_plan_op(module, block, "std.aggregate", operands, attrs)
+}
+
 
 /// Build the `FROM` subtree as a left-deep join chain.
 ///
@@ -949,21 +1273,25 @@ fn lower_function(
     if expr.filter.is_some() {
         return Err(unsupported(expr.span, "aggregate FILTER (WHERE ...)"));
     }
-    if expr.distinct {
-        return Err(unsupported(expr.span, "DISTINCT function arguments"));
-    }
     let name = expr
         .tok
         .as_ref()
         .ok_or_else(|| malformed(expr, "function call without a name"))?;
-    if is_aggregate_name(&name.text) {
-        return Err(unsupported(
-            expr.span,
-            format!(
-                "aggregate function `{}` (P3a has no aggregation)",
-                name.text
-            ),
-        ));
+    let lower = name.text.to_ascii_lowercase();
+    let aggregate = is_supported_aggregate(&lower);
+    if !aggregate {
+        if is_unmodelled_aggregate(&lower) {
+            return Err(unsupported(
+                expr.span,
+                format!(
+                    "aggregate function `{}` (not modelled by the v1 aggregate plan)",
+                    name.text
+                ),
+            ));
+        }
+        if expr.distinct {
+            return Err(unsupported(expr.span, "DISTINCT function arguments"));
+        }
     }
     let empty = ExprList::default();
     let args = expr.args.as_ref().unwrap_or(&empty);
@@ -972,23 +1300,39 @@ fn lower_function(
     put_len(&mut attrs, "name_len", 1);
     put_str(&mut attrs, "name.0.value", &name.text);
     put_str(&mut attrs, "args_style", "list");
-    put_len(&mut attrs, "args_len", args.items.len());
+    if expr.distinct {
+        put_str(&mut attrs, "duplicate_treatment", "distinct");
+    }
+    // `f(*)` is an empty argument list in sltAST; the marker lowers to the
+    // typed `wildcard` argument kind that `ssa_bridge` decodes back to
+    // `FunctionArgExpr::Wildcard` (so the projection keeps `count(*)`).
+    let star = aggregate
+        && (expr.num == Some(1)
+            || (args.items.len() == 1 && args.items[0].expr.op == EOp::Asterisk));
+    put_len(&mut attrs, "args_len", if star { 1 } else { args.items.len() });
     let mut operands = Vec::with_capacity(args.items.len());
-    for (index, arg) in args.items.iter().enumerate() {
-        if arg.sorter_ref {
-            return Err(unsupported(
-                arg.expr.span,
-                "ORDER BY inside a function call",
-            ));
+    if star {
+        if expr.distinct {
+            return Err(unsupported(expr.span, "DISTINCT with `*` aggregate argument"));
         }
-        if arg.expr.op == EOp::Asterisk {
-            return Err(unsupported(
-                arg.expr.span,
-                format!("`*` argument to function `{}`", name.text),
-            ));
+        put_str(&mut attrs, "args.0.kind", "wildcard");
+    } else {
+        for (index, arg) in args.items.iter().enumerate() {
+            if arg.sorter_ref {
+                return Err(unsupported(
+                    arg.expr.span,
+                    "ORDER BY inside a function call",
+                ));
+            }
+            if arg.expr.op == EOp::Asterisk {
+                return Err(unsupported(
+                    arg.expr.span,
+                    format!("`*` argument to function `{}`", name.text),
+                ));
+            }
+            put_str(&mut attrs, &format!("args.{index}.kind"), "expr");
+            operands.push(lower_expr(module, block, &arg.expr, false)?);
         }
-        put_str(&mut attrs, &format!("args.{index}.kind"), "expr");
-        operands.push(lower_expr(module, block, &arg.expr, false)?);
     }
     Ok(add_expr_op(
         module,
@@ -998,13 +1342,6 @@ fn lower_function(
         attrs,
         expr_type(predicate),
     ))
-}
-
-fn is_aggregate_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "count" | "sum" | "total" | "avg" | "min" | "max" | "group_concat" | "string_agg"
-    )
 }
 
 fn binary_op(op: EOp) -> Option<&'static str> {

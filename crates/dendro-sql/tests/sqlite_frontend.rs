@@ -62,6 +62,28 @@ fn attr_str<'a>(op: &'a Operation, key: &str) -> &'a str {
     }
 }
 
+fn attr_int(op: &Operation, key: &str) -> i64 {
+    match op.attrs.get(key) {
+        Some(dendro_ir::Attr::Int(value)) => *value,
+        other => panic!("expected int attribute `{key}`, got {other:?}"),
+    }
+}
+
+fn attr_bool(op: &Operation, key: &str) -> bool {
+    match op.attrs.get(key) {
+        Some(dendro_ir::Attr::Bool(value)) => *value,
+        other => panic!("expected bool attribute `{key}`, got {other:?}"),
+    }
+}
+
+fn aggregate_op(module: &Module) -> &Operation {
+    module
+        .ops
+        .iter()
+        .find(|op| op.name == "std.aggregate")
+        .expect("expected a std.aggregate op")
+}
+
 fn defining_op(module: &Module, value: ValueId) -> &Operation {
     match module.values[value.0 as usize].def {
         ValueDef::Op { op, .. } => &module.ops[op.0 as usize],
@@ -319,6 +341,223 @@ fn distinct_matches_legacy_and_all_is_plain() {
 }
 
 #[test]
+fn count_star_global_aggregate_matches_legacy() {
+    let plan = assert_matches_legacy("SELECT count(*) FROM t");
+    match plan {
+        Plan::Project {
+            exprs, names, input, ..
+        } => {
+            assert_eq!(names, vec!["count(*)".to_string()]);
+            assert_eq!(exprs.len(), 1);
+            match *input {
+                Plan::Aggregate { keys, aggs, input } => {
+                    assert!(keys.is_empty(), "global aggregate has no keys");
+                    assert!(matches!(*input, Plan::Scan { .. }));
+                    assert_eq!(aggs.len(), 1);
+                    let agg = &aggs[0];
+                    assert_eq!(agg.func, "count");
+                    assert_eq!(agg.arg, None, "COUNT(*) has no argument expression");
+                    assert!(agg.is_star);
+                    assert!(!agg.distinct);
+                    assert_eq!(agg.display, "count(*)");
+                }
+                other => panic!("expected an aggregate under the projection, got {other:?}"),
+            }
+        }
+        other => panic!("expected a projection root, got {other:?}"),
+    }
+
+    // P1c-3 typed layout: the aggregate has only the input operand; no
+    // expression text is stored in attributes.
+    let (module, _root) = lower("SELECT count(*) FROM t");
+    let aggregate = aggregate_op(&module);
+    assert_eq!(aggregate.operands.len(), 1);
+    assert_eq!(attr_str(aggregate, "expr_layout"), "ssa");
+    assert_eq!(attr_int(aggregate, "keys_len"), 0);
+    assert_eq!(attr_int(aggregate, "aggs_len"), 1);
+    assert_eq!(attr_str(aggregate, "aggs.0.func"), "count");
+    assert!(attr_bool(aggregate, "aggs.0.is_star"));
+    assert!(!aggregate.attrs.contains_key("aggs.0.arg"));
+    assert!(module.ops.iter().all(|op| op.name != "std.expr"));
+}
+
+#[test]
+fn count_star_with_group_by_matches_legacy() {
+    let plan = assert_matches_legacy("SELECT a, count(*) FROM t GROUP BY a");
+    match plan {
+        Plan::Project { input, .. } => match *input {
+            Plan::Aggregate { keys, aggs, input } => {
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys[0].to_string(), "a");
+                assert!(matches!(*input, Plan::Scan { .. }));
+                assert_eq!(aggs.len(), 1);
+                assert_eq!(aggs[0].func, "count");
+                assert!(aggs[0].is_star);
+                assert_eq!(aggs[0].arg, None);
+            }
+            other => panic!("expected aggregate under project, got {other:?}"),
+        },
+        other => panic!("expected projection root, got {other:?}"),
+    }
+    assert_matches_legacy("SELECT a, count(*) FROM t GROUP BY 1");
+    assert_matches_legacy("SELECT c.region, count(*) FROM orders o JOIN customers c ON o.cid = c.id GROUP BY c.region");
+}
+
+#[test]
+fn sum_avg_min_max_aggregates_match_legacy() {
+    let plan = assert_matches_legacy("SELECT sum(x), avg(y), min(z), max(w) FROM t");
+    match plan {
+        Plan::Project { input, .. } => match *input {
+            Plan::Aggregate { aggs, .. } => {
+                let funcs: Vec<&str> = aggs.iter().map(|agg| agg.func.as_str()).collect();
+                assert_eq!(funcs, vec!["sum", "avg", "min", "max"]);
+                for agg in &aggs {
+                    assert!(!agg.is_star);
+                    assert!(!agg.distinct);
+                    assert!(agg.arg.is_some());
+                }
+            }
+            other => panic!("expected aggregate under project, got {other:?}"),
+        },
+        other => panic!("expected projection root, got {other:?}"),
+    }
+    assert_matches_legacy("SELECT abs(count(x)) FROM t");
+    assert_matches_legacy("SELECT sum(x + 1) FROM t");
+    assert_matches_legacy("SELECT sum(*) FROM t");
+}
+
+#[test]
+fn distinct_aggregate_arguments_match_legacy() {
+    let plan = assert_matches_legacy("SELECT count(DISTINCT x) FROM t");
+    match plan {
+        Plan::Project { input, .. } => match *input {
+            Plan::Aggregate { aggs, .. } => {
+                assert_eq!(aggs.len(), 1);
+                assert_eq!(aggs[0].func, "count");
+                assert!(aggs[0].distinct);
+                assert!(!aggs[0].is_star);
+                assert_eq!(
+                    aggs[0].arg.as_ref().map(|arg| arg.to_string()),
+                    Some("x".to_string())
+                );
+                assert_eq!(aggs[0].display, "count(DISTINCT x)");
+            }
+            other => panic!("expected aggregate under project, got {other:?}"),
+        },
+        other => panic!("expected projection root, got {other:?}"),
+    }
+    assert_matches_legacy("SELECT sum(DISTINCT x) FROM t");
+}
+
+#[test]
+fn having_lowers_to_filter_above_aggregate() {
+    // HAVING aggregate calls are collected after the projection calls, and the
+    // predicate sits above the aggregate.
+    let plan = assert_matches_legacy("SELECT count(x) FROM t HAVING sum(y) > 1");
+    match plan {
+        Plan::Project { input, .. } => match *input {
+            Plan::Filter { pred, input } => {
+                assert_eq!(pred.to_string(), "sum(y) > 1");
+                match *input {
+                    Plan::Aggregate { keys, aggs, .. } => {
+                        assert!(keys.is_empty());
+                        let funcs: Vec<&str> = aggs.iter().map(|agg| agg.func.as_str()).collect();
+                        assert_eq!(funcs, vec!["count", "sum"]);
+                    }
+                    other => panic!("expected aggregate under HAVING filter, got {other:?}"),
+                }
+            }
+            other => panic!("expected HAVING filter under project, got {other:?}"),
+        },
+        other => panic!("expected projection root, got {other:?}"),
+    }
+    assert_matches_legacy("SELECT count(*) FROM t HAVING count(*) > 1");
+    assert_matches_legacy("SELECT sum(x) AS s FROM t HAVING s > 1");
+}
+
+#[test]
+fn aggregate_join_where_order_limit_matches_legacy() {
+    let plan = assert_matches_legacy(
+        "SELECT c.region, count(*), sum(o.total) FROM orders o JOIN customers c ON o.cid = c.id \
+         WHERE o.total >= 50 GROUP BY c.region HAVING sum(o.total) > 10 ORDER BY c.region",
+    );
+    // v1 order: Sort -> Project -> Filter(HAVING) -> Aggregate -> Filter(WHERE) -> Join.
+    match plan {
+        Plan::Sort { input, .. } => match *input {
+            Plan::Project { input, .. } => match *input {
+                Plan::Filter { input, .. } => match *input {
+                    Plan::Aggregate { keys, aggs, input } => {
+                        assert_eq!(keys.len(), 1);
+                        assert_eq!(aggs.len(), 2);
+                        assert!(matches!(*input, Plan::Filter { .. }));
+                    }
+                    other => panic!("expected aggregate under HAVING, got {other:?}"),
+                },
+                other => panic!("expected HAVING filter under project, got {other:?}"),
+            },
+            other => panic!("expected projection under sort, got {other:?}"),
+        },
+        other => panic!("expected sort root, got {other:?}"),
+    }
+    assert_matches_legacy(
+        "SELECT count(x) FROM t GROUP BY a HAVING sum(y) > 1 ORDER BY count(x) LIMIT 2",
+    );
+}
+
+#[test]
+fn group_by_alias_matches_legacy() {
+    // `build_plan` resolves a bare GROUP BY identifier to the projection
+    // expression when it matches an alias (case-insensitive).
+    for sql in [
+        "SELECT a AS k, count(*) FROM t GROUP BY k",
+        "SELECT a AS k, count(*) FROM t GROUP BY K",
+    ] {
+        let plan = assert_matches_legacy(sql);
+        match plan {
+            Plan::Project { input, .. } => match *input {
+                Plan::Aggregate { keys, .. } => {
+                    assert_eq!(keys.len(), 1);
+                    assert_eq!(keys[0].to_string(), "a");
+                }
+                other => panic!("expected aggregate for `{sql}`, got {other:?}"),
+            },
+            other => panic!("expected projection for `{sql}`, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn aggregate_unsupported_constructs_fail_loudly() {
+    assert_unsupported(
+        "SELECT group_concat(x) FROM t",
+        "aggregate function `group_concat`",
+    );
+    assert_unsupported("SELECT total(x) FROM t", "aggregate function `total`");
+    assert_unsupported(
+        "SELECT string_agg(x) FROM t",
+        "aggregate function `string_agg`",
+    );
+    assert_unsupported(
+        "SELECT sum(x) FILTER (WHERE y > 0) FROM t",
+        "aggregate FILTER",
+    );
+    assert_unsupported("SELECT count(*) FILTER (WHERE y) FROM t", "aggregate FILTER");
+    assert_unsupported("SELECT sum(x) OVER () FROM t", "window function");
+    assert_unsupported(
+        "SELECT sum(x) OVER (PARTITION BY a) FROM t",
+        "window function",
+    );
+    assert_unsupported(
+        "SELECT count((SELECT 1)) FROM t",
+        "expression operator TK_SELECT",
+    );
+    assert_unsupported(
+        "SELECT sum(x ORDER BY y) FROM t",
+        "aggregate ORDER BY / WITHIN GROUP",
+    );
+}
+
+#[test]
 fn unsupported_constructs_fail_loudly() {
     assert_unsupported(
         "SELECT * FROM a RIGHT JOIN b ON a.id = b.id",
@@ -331,10 +570,8 @@ fn unsupported_constructs_fail_loudly() {
     assert_unsupported("SELECT * FROM a NATURAL JOIN b", "NATURAL JOIN");
     assert_unsupported("SELECT * FROM a NATURAL LEFT JOIN b", "NATURAL JOIN");
     assert_unsupported("SELECT * FROM a JOIN b USING (id)", "USING");
-    assert_unsupported("SELECT count(*) FROM t", "aggregate function");
-    assert_unsupported("SELECT sum(v) FROM t", "aggregate function");
-    assert_unsupported("SELECT a FROM t GROUP BY a", "GROUP BY");
-    assert_unsupported("SELECT a FROM t HAVING a > 1", "HAVING");
+    assert_unsupported("SELECT a FROM t HAVING a > 1", "HAVING without GROUP BY");
+    assert_unsupported("SELECT * FROM t GROUP BY ALL", "GROUP BY ALL");
     assert_unsupported("SELECT * FROM (SELECT 1) AS s", "subquery in FROM");
     assert_unsupported("SELECT * FROM json_each('x')", "table-valued function");
     assert_unsupported("SELECT (SELECT 1) FROM t", "expression operator TK_SELECT");

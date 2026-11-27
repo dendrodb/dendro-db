@@ -35,9 +35,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use dendro_ir::{Attr, BlockId, Module, Operation, Type, ValueDef, ValueId};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart, SelectItem,
-    SetExpr, Statement, UnaryOperator, Value, ValueWithSpan,
+    BinaryOperator, CaseWhen, CastKind, DataType, DuplicateTreatment, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
+    SelectItem, SetExpr, Statement, UnaryOperator, Value, ValueWithSpan,
 };
 use sqlparser::tokenizer::{Span, Token};
 
@@ -681,12 +681,21 @@ fn lower_function(
     }
     let name =
         ident_parts_of_object_name(&function.name).ok_or_else(|| unsupported_expr(original))?;
+    let mut duplicate_treatment = None;
     let (args_style, args) = match &function.args {
         FunctionArguments::None => ("none", &[][..]),
         FunctionArguments::List(list) => {
-            if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+            if !list.clauses.is_empty() {
                 return Err(unsupported_expr(original));
             }
+            // P3c: `DISTINCT` aggregate arguments (`count(DISTINCT x)`) are
+            // preserved as an attribute; `ALL` stays unencoded (same shape as
+            // no quantifier).
+            duplicate_treatment = match &list.duplicate_treatment {
+                None => None,
+                Some(DuplicateTreatment::Distinct) => Some("distinct"),
+                Some(_) => return Err(unsupported_expr(original)),
+            };
             ("list", list.args.as_slice())
         }
         FunctionArguments::Subquery(_) => return Err(unsupported_expr(original)),
@@ -695,6 +704,9 @@ fn lower_function(
     let mut attrs = Attrs::new();
     put_ident_parts(&mut attrs, "name", &name);
     put_str(&mut attrs, "args_style", args_style);
+    if let Some(treatment) = duplicate_treatment {
+        put_str(&mut attrs, "duplicate_treatment", treatment);
+    }
     put_len(&mut attrs, "args_len", args.len());
     let mut operands = Vec::with_capacity(args.len());
     for (index, arg) in args.iter().enumerate() {
@@ -1631,6 +1643,16 @@ fn decode_expr_inner(
     }
 }
 
+fn decode_duplicate_treatment(op: &Operation) -> Result<Option<DuplicateTreatment>, String> {
+    match get_opt_str(op, "duplicate_treatment")? {
+        None => Ok(None),
+        Some("distinct") => Ok(Some(DuplicateTreatment::Distinct)),
+        Some(other) => Err(format!(
+            "unsupported `std.function` duplicate treatment `{other}`"
+        )),
+    }
+}
+
 fn decode_literal(op: &Operation) -> Result<Expr, String> {
     expect_operands(op, 0)?;
     let kind = get_str(op, "kind")?;
@@ -1697,7 +1719,7 @@ fn decode_function(
             FunctionArguments::None
         }
         "list" => FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
+            duplicate_treatment: decode_duplicate_treatment(op)?,
             args,
             clauses: Vec::new(),
         }),
