@@ -71,3 +71,43 @@
 - `cargo test -p dendro-ir -p dendro-sql` 全绿；`clippy -D warnings`；
 - 每阶段 `git status` 只包含本阶段文件；
 - 设计文档/PROGRESS 记录诚实状态；未完成项显式标 TODO，不静默降级。
+
+## 执行状态（2026-11-27）
+
+已按顺序完成并入库：
+
+| 阶段 | 提交 | 内容 |
+|---|---|---|
+| P1b | `36d6e52` | Plan↔SSA 结构桥 |
+| P1c-1 | `568d7f7` | `ops/std.td` + `regen-ops` |
+| P1c-2 | `3e01ff6` | 核心表达式 SSA（Filter/Join/SemiJoin/Project/Sort） |
+| P1c-3 | `d67ba6b` | Aggregate/Window 表达式 SSA |
+| P2a | `787fbdd` | PassManager + filter order |
+| P2b | `806e5bb` | IN 列表重写 |
+| P2c | `2b63f5d` | eq-copy |
+| P2d | `2382e6d` | pushdown |
+| P3a | `759a736` | SQLite sltAST → SSA 最小前端 |
+| P3b | `2cd97f3` | SQLite JOIN + DISTINCT |
+| P3c | `3888590` + `eff1af3` | SQLite 聚合/GROUP BY/HAVING（含 sltAST 修复） |
+| P4a | `e5d46ec` | 能力表 + regen-caps + legalize 分析 |
+| P4b1 | `22f7878` | legalize_apply/drop/rename/hint |
+| P4b2 | `5e7d486` | 目标 SQL 发射 + EXPLAIN MIGRATION |
+
+已完成的能力：
+
+- SSA 核心 + 双文本 + verifier + 定义驱动 Op 注册；
+- Plan/表达式/Aggregate/Window 的 SSA 化；
+- 4 条纯重写链的 SSA pass（filter order、IN、eq-copy、pushdown），均与旧链双跑差分；
+- SQLite SELECT 子集前端（单表/JOIN/DISTINCT/聚合/GROUP BY/HAVING/ORDER/LIMIT），不经 sqlparser；
+- 能力表/策略/报告/模块级合法化/hint 保留；查询子集 SQL 发射 + 三方言重解析测试。
+
+仍未完成（显式边界）：
+
+- P3d：SQLite 窗口/CTE/子查询/DML/DDL；PG/MySQL 前端；
+- P2 核心侧 `rewrite_stat_prop`/`rewrite_join_order` 的 SSA 化、DCE；
+- P4 的 DML/DDL/upsert/RETURNING 真实发射、`pg.distinct_on → ROW_NUMBER` / `FILTER → CASE`
+  等 lossy recipe、hint 的目标语法翻译（目前 non-native hint 只能 PreserveAsComment/Drop/Error）；
+- 方言本地化仅覆盖标识符引号；LIMIT/OFFSET、`||`、类型名拼写、双引号字符串仍是后续项；
+- 全量 clippy 仍被 `dendro-parse` 既有 lint/用户 WIP warning 阻断（P4 阶段用
+  `--no-deps` 验证本阶段 crate）。
+
