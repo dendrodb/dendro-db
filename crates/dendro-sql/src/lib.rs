@@ -14,6 +14,7 @@ pub mod access;
 pub mod agg;
 pub mod catalog;
 pub mod dialect;
+pub mod emit;
 pub mod error;
 pub mod host;
 pub mod optimize;
@@ -47,6 +48,7 @@ pub use catalog::{
     ValueTypeBinding, VectorElem,
 };
 pub use dialect::{DialectProfile, SqlDialect};
+pub use emit::{emit_target_sql, render_migration_report, EmitError, EmitOutput};
 pub use error::{Result, SqlError};
 pub use parse::{parse_batch, parse_only, split_statements};
 pub use plan::{print_plan, Plan, SchemaLookup};

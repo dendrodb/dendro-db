@@ -281,6 +281,19 @@ TOML 的 schema 在生成器里校验（未知 Op、未知 LossKind、缺 target
 > **P4b1 仍不发射 SQL**：`std.upsert` → `pg.insert_on_conflict` / `sqlite.on_conflict`、
 > `pg.distinct_on` → ROW_NUMBER 等真实 lowering、MySQL 无 FILTER/窗口 `EXCLUDE`
 > 的显式 `Unsupported`，以及 emit 端 golden/差分属于 P4b2。
+>
+> **实施状态（P4b2）**：`dendro-sql::emit` 落地目标 SQL 发射与报告：
+> `emit_target_sql`（clone 模块 → `legalize_apply` → `ssa_to_plan` → `plan_to_sql` →
+> 目标标识符引号 → `PreserveAsComment` 注释前置）与 `render_migration_report`
+> （`EXPLAIN MIGRATION`，稳定排序，显式 loss 级别）。发射范围是**查询子集**、
+> 且必须通过 P4a 能力表：基线关系 Op（scan/filter/project/join/aggregate/distinct/
+> sort/limit/setop）与 P1c-2 typed expression SSA；DML/DDL/upsert/`RETURNING`
+> 不发射，按 legalization 或 decode/emit 阶段显式失败。能力表补齐 typed expression
+> SSA 的 native 行（三目标）；`std.window`/`std.cte`/`std.subquery_scan`/
+> `std.semi_join` 仍按 P4a 的显式边界保留为缺行错误。已知方言差异：仅标识符
+> 引号已本地化（MySQL 反引号）；`LIMIT/OFFSET` 组合语义、`||` 字符串拼接与类型名尚未
+> 本地化；`Native`/`Translated` hint 的目标位置/翻译未实现，emit 显式 `Unsupported`，
+> 当前只有 `PreserveAsComment` 以 `/* ... */` 前置。
 
 ### 6.2 策略
 
