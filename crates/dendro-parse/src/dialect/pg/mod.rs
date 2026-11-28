@@ -2,6 +2,7 @@
 
 #[allow(non_upper_case_globals)]
 pub mod keywords_gen;
+pub mod lexer;
 #[allow(non_upper_case_globals)]
 pub mod rules_gen;
 #[allow(non_upper_case_globals)]

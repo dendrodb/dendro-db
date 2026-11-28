@@ -1278,6 +1278,45 @@ fn scan_gram_rules(text: &str) -> Result<Vec<(String, Vec<String>, String)>> {
     Ok(out)
 }
 
+/// 提取 gram.tab.c 的 yytokentype 枚举：(token 名, 外部码)。
+fn extract_token_enum(c: &str) -> Result<Vec<(String, i32)>> {
+    let start = c.find("enum yytokentype").ok_or("未找到 yytokentype 枚举")?;
+    let body_start = c[start..].find('{').ok_or("枚举缺 {")? + start + 1;
+    let body_end = c[body_start..].find("};").ok_or("枚举缺 };")? + body_start;
+    let body = &c[body_start..body_end];
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let t = line.trim().trim_end_matches(',');
+        if t.is_empty() || t.starts_with("/*") {
+            continue;
+        }
+        // 形如 `IDENT = 258,  /* IDENT  */` 或 `YYEOF = 0,`
+        let mut it = t.split('=');
+        let name = match it.next() {
+            Some(n) => n.trim(),
+            None => continue,
+        };
+        let code_raw = match it.next() {
+            Some(v) => v.trim(),
+            None => continue,
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let end = code_raw
+            .find(|ch: char| !ch.is_ascii_digit() && ch != '-')
+            .unwrap_or(code_raw.len());
+        let code = code_raw[..end]
+            .parse::<i32>()
+            .map_err(|_| format!("枚举值解析失败: {name} = {code_raw}"))?;
+        out.push((name.to_string(), code));
+    }
+    if out.len() < 100 {
+        return Err(format!("yytokentype 枚举提取过少: {}", out.len()));
+    }
+    Ok(out)
+}
+
 fn regen_pg() -> Result<()> {
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let gram_dir = crate_dir.join("grammar/pg");
@@ -1327,6 +1366,10 @@ fn regen_pg() -> Result<()> {
     let yyundeftok = extract_const(&c, "YYUNDEFTOK").unwrap_or(2);
     let yyterror = extract_const(&c, "YYTERROR").unwrap_or(1);
 
+    // token 外部码（yylex 返回值/枚举值）：bison 3.8 用户 token 从 258 起，
+    // 与符号号（yytname 索引）不同——经 yytranslate 桥接
+    let token_codes = extract_token_enum(&c)?;
+
     // 3. kwlist 关键字
     let kw_src = fs::read_to_string(gram_dir.join("kwlist.h")).map_err(|e| e.to_string())?;
     let keywords = extract_pg_keywords(&kw_src)?;
@@ -1373,6 +1416,21 @@ fn regen_pg() -> Result<()> {
     tg.push_str("// clang-format off\n");
     tg.push_str("#![allow(clippy::all)]\n\n");
     tg.push_str(&fmt_strs("YYTNAME", &yytname));
+    // 外部码表：(token 名, yylex 外部码)——词法器按此产出，经 YYTRANSLATE 映符号号
+    {
+        let mut tc = String::new();
+        let _ = writeln!(tc, "pub static TOKEN_CODES: &[(&str, i32)] = &[");
+        for chunk in token_codes.iter().map(|(n, v)| format!("({n:?}, {v}),")).collect::<Vec<_>>().chunks(6) {
+            tc.push_str("    ");
+            for k in chunk {
+                tc.push_str(k);
+                tc.push(' ');
+            }
+            tc.push('\n');
+        }
+        tc.push_str("];\n\n");
+        tg.push_str(&tc);
+    }
     // PG 的 yypact 声明为 int（值域超 i16），统一用 i32 承载
     tg.push_str(&fmt_ints(
         "YYTRANSLATE",
