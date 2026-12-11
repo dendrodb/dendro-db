@@ -10,3 +10,11 @@ verification/kani/*.json
 docs/research/states/
 docs/research/*_TTrace_*
 verification/*/target/
+
+# Python 字节码缓存
+__pycache__/
+*.pyc
+
+# TLC 模型检查生成的 trace（二进制 + 生成的反例模块 + 状态转储）
+spec/*_TTrace_*
+spec/trace.txt.dump
